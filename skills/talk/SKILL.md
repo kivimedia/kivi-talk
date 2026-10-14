@@ -141,6 +141,11 @@ work is not:
 3. Correct anything the voice told them that was wrong.
 4. Write a short report: what was done on the call, what you did after it, anything still open.
 
+The ended call page offers **Start a new call**. It starts a fresh call in this same session (no
+new `/talk` needed). When that happens you are told, either in the hand-off itself or when you
+next stop ("The user started a new voice call from the call page"): call `call_next` and loop on
+it exactly as above.
+
 ## Listening mode (dictation)
 
 By default the voice treats a long pause as the end of the user's turn and may jump in. When the

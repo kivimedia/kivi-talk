@@ -330,7 +330,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     else if (phase === "connecting") { go.textContent = "Cancel"; go.className = "stop"; }
     else if (phase === "live") { go.textContent = "End call"; go.className = "stop"; }
     else if (phase === "closing") { go.textContent = "Hanging up..."; go.disabled = true; }
-    else { go.textContent = "Call ended"; go.disabled = true; }
+    else { go.textContent = restarting ? "Starting a new call..." : "Start a new call"; go.disabled = restarting; }
     if (elsewhere()) { go.textContent = "Live in another tab"; go.disabled = true; }
     $("mute").hidden = phase !== "live";
     $("attach").disabled = phase === "ended";
@@ -389,7 +389,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
           phase = "ended";
           setItems([]);
           endAttachments();
-          setStatus("This call has ended.", (m.endReason || "") + " Run /talk in Claude to call again.");
+          setStatus("This call has ended.", (m.endReason || "") + " Press Start a new call to talk again.");
         }
       }
       render();
@@ -554,6 +554,28 @@ button.small { padding: 6px 10px; font-size: 14px; }
      open for another try; only End call (phase live) ends it. A double click would otherwise
      start a connection and then cancel it, or worse, end the call. */
   var lastGoClick = 0;
+
+  /* An ended call offers a new one in the same Claude session. The bridge gives this tab the new
+     call's cookie and its address; Claude's Stop hook sends it back to call_next for it. A hang-up
+     that has not reached the bridge yet answers 409 open, so wait a moment and ask again. */
+  var restarting = false;
+  async function restartCall() {
+    if (restarting) return;
+    restarting = true;
+    render();
+    setStatus("Starting a new call...", "Asking Claude's bridge for a fresh call in this same session.");
+    var r = null, j = {};
+    for (var i = 0; i < 15; i++) {
+      try { r = await api("/restart", {}); j = await r.json().catch(function () { return {}; }); }
+      catch (e) { r = null; j = {}; }
+      if (r && r.ok && j.url) { setStatus("New call ready.", "Opening it..."); location.replace(j.url); return; }
+      if (!(r && r.status === 409 && j.open)) break;
+      await new Promise(function (ok) { setTimeout(ok, 400); });
+    }
+    restarting = false;
+    render();
+    setStatus("Could not start a new call.", (r ? (j.error || "HTTP " + r.status) : "Claude's session may have closed.") + " Run /talk in Claude to call again.");
+  }
   function callOff() {
     if (liveAttempt) api("/state", { state: "reset", attempt: liveAttempt }).catch(noop);
     liveAttempt = null;
@@ -573,6 +595,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     lastGoClick = now;
     if (phase === "live") { hangUp("You ended the call."); return; }
     if (phase === "connecting") { cancelConnect(); return; }
+    if (phase === "ended") { restartCall(); return; }
     if (phase !== "idle") return;
     if (elsewhere()) { showElsewhere(); return; }
     if (!CFG.keyPresent) { showKey(); setStatus("Add your OpenAI key to start.", "It is used only to open the voice session."); return; }
@@ -988,7 +1011,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     setItems([]);
     render();
     var took = wasLive ? Date.now() - startedAt : 0;
-    setStatus("Call ended.", reason + (wasLive ? " " + mmss(took) + " live, about $" + (took / 60000 * CFG.pricePerMinute).toFixed(2) + "." : "") + " Run /talk in Claude to call again.");
+    setStatus("Call ended.", reason + (wasLive ? " " + mmss(took) + " live, about $" + (took / 60000 * CFG.pricePerMinute).toFixed(2) + "." : "") + " Press Start a new call to talk again.");
     addLine("Call", "ended: " + reason, "note");
     api("/state", { state: "closed", reason: reason, usage: usage, tail: tail }, true).catch(noop);
     if (es) { try { es.close(); } catch (e) {} es = null; }
@@ -2163,12 +2186,14 @@ button.small { padding: 6px 10px; font-size: 14px; }
     phase = "ended";
     setItems([]);
     render();
-    setStatus("This call has ended.", (CFG.endReason || "") + " Run /talk in Claude to call again.");
+    setStatus("This call has ended.", (CFG.endReason || "") + " Press Start a new call to talk again.");
   } else if (elsewhere()) {
     showElsewhere();
   } else if (!CFG.keyPresent) {
     showKey();
     setStatus("Add your OpenAI key, then press Start talking.", "One time only. It stays on this computer.");
+  } else if (CFG.restarted && CFG.claude === "away") {
+    setStatus("New call ready.", "Press Start talking, or type a request below. Claude joins as soon as it finishes what it is doing in its window; if that window is idle, send it any message.");
   } else {
     setStatus("Ready.", "Press Start talking, then just talk. Claude does the work in its window while you talk.");
   }

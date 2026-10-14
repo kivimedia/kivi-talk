@@ -75,8 +75,10 @@ function dropBinding(sessionId) {
 function bridgeFor(b) {
   try {
     const f = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "bridges", `${Number(b.port)}.json`), "utf8"));
-    if (f.call !== b.call) return null;   // that port now belongs to a different call
-    return { base: `http://127.0.0.1:${Number(b.port)}/c/${f.call}`, token: f.hookToken };
+    /* That port now belongs to a different bridge, unless the bridge itself moved on to a call the
+       user restarted from the page: every call one bridge has had is the same session's. */
+    if (f.call !== b.call && !(Array.isArray(f.past) && f.past.includes(b.call))) return null;
+    return { base: `http://127.0.0.1:${Number(b.port)}/c/${f.call}`, token: f.hookToken, call: f.call };
   } catch { return null; }
 }
 
@@ -191,7 +193,7 @@ async function main() {
     return;
   }
 
-  const b = readBinding(sid);
+  let b = readBinding(sid);
   if (!b) return;
   const br = bridgeFor(b);
   if (!br) { dropBinding(sid); return; }
@@ -205,23 +207,29 @@ async function main() {
       if (e.name !== "TimeoutError") dropBinding(sid);
       return;
     }
-    if (st.state === "ended") { dropBinding(sid); return; }
+    /* Ended: let Claude stop, but keep the binding while the bridge lives, so a new call the user
+       starts from the ended page still reaches this session at its next stop. */
+    if (st.state === "ended") return;
     if (st.nextPending) return;                   // already listening (maybe in the background)
+    const restarted = br.call !== b.call;
+    if (restarted) { b = { ...b, call: br.call, blocks: 0, lastLoopAt: 0, gaveUp: false }; writeBinding(sid, b); }
     /* A loop guard. If Claude has been sent back three times and has not touched the call
        since, something is wrong that another block will not fix: let it stop, and say so. */
-    if (st.lastLoopAt && st.lastLoopAt === b.lastLoopAt && b.blocks >= 3) {
+    if ((st.lastLoopAt || 0) === (b.lastLoopAt || 0) && b.blocks >= 3) {
       if (!b.gaveUp) {   // said once, not on every later stop
         writeBinding(sid, { ...b, gaveUp: true });
         try { await postJson(br, "/notify", { text: "Claude stopped listening on the call. Type in its window, or say goodbye and call again.", kind: "stopped" }); } catch {}
       }
       return;
     }
-    writeBinding(sid, { ...b, blocks: st.lastLoopAt === b.lastLoopAt ? (b.blocks || 0) + 1 : 1, lastLoopAt: st.lastLoopAt || 0 });
+    writeBinding(sid, { ...b, blocks: (st.lastLoopAt || 0) === (b.lastLoopAt || 0) ? (b.blocks || 0) + 1 : 1, lastLoopAt: st.lastLoopAt || 0 });
     const waiting = (st.queued || []).length;
     out({
       decision: "block",
-      reason: waiting
-        ? `The voice call is still open and ${waiting} spoken request(s) are waiting. Call call_next now to get the next one.`
+      reason: restarted
+        ? `The user started a new voice call from the call page after the last one ended${waiting ? `, and ${waiting} request(s) are already waiting` : ""}. Call call_next now and keep looping on it, as in /talk (call_say to answer, call_next again).`
+        : waiting
+        ?`The voice call is still open and ${waiting} spoken request(s) are waiting. Call call_next now to get the next one.`
         : "The voice call is still open. Call call_next to wait for the user's next spoken request (call_end only if they asked to hang up).",
     });
     return;

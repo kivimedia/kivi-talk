@@ -1106,7 +1106,7 @@ def(17, "files that never went with a request: a stopped queued request, then th
   await until(async () => (await logLines(page)).some((l) => l.text === NOTE), 4000, "the page to say the file did not go");
   await until(async () => (await sent(page)).some((m) => m.type === "session.close"), 8000, "the page to close the voice session");
   await live(page, { type: "session.closed", usage: { seconds: 30 } });
-  await until(async () => (await page.$eval("#go", (el) => el.textContent)) === "Call ended", 4000, "the page to show the call ended");
+  await until(async () => (await page.$eval("#go", (el) => el.textContent)) === "Start a new call", 4000, "the page to show the call ended");
   const lines = (await logLines(page)).filter((l) => /left-behind/.test(l.text));
   check(lines.length === 1 && lines[0].who === "Call", "the page said it once, and never as 'You shared'", lines.map((l) => l.who + ": " + l.text).join(" | "));
   check((await chipTexts(page)).length === 0, "no chip is left on the ended page");
@@ -1318,6 +1318,44 @@ def(21, "talk while Claude works: a status question the voice answered is a side
   await voiceSays(page, "On it.");
   const q = await until(async () => { const s = JSON.parse(await b.tool("call_status")); return s.queued.length ? s.queued : null; }, 6000, "the new ask in the queue");
   check(q.length === 1 && q[0].text === ASK, "the new ask is queued as a task", JSON.stringify(q));
+});
+
+def(22, "0.6.5: after End call the page offers Start a new call, and the new call reaches the same Claude session", async ({ b, page, check, info }) => {
+  const first = JSON.parse(await b.tool("call_status")).call;
+  await sleep(900);   // past the button's double-click guard (Start talking was just pressed)
+  await page.click("#go");   // End call
+  await until(async () => (await sent(page)).some((m) => m.type === "session.close"), 8000, "the page to close the voice session");
+  await live(page, { type: "session.closed", usage: { seconds: 12 } });
+  await until(async () => (await page.$eval("#go", (el) => el.textContent)) === "Start a new call", 6000, "the restart button");
+  const btn = await page.$eval("#go", (el) => ({ disabled: el.disabled, bg: getComputedStyle(el).backgroundColor, fg: getComputedStyle(el).color }));
+  check(!btn.disabled, "the ended page's button is enabled", JSON.stringify(btn));
+  check(/Press Start a new call to talk again\.$/.test(await status(page)), "the status says how to talk again", await status(page));
+  info("ended page screenshots: " + await shots(page, "restart-ended", "main, body"));
+  const end = await b.tool("call_next", { wait_seconds: 5 });
+  check(/^CALL ENDED \(You ended the call\.\)/.test(end), "Claude gets the hand-off", firstLine(end));
+
+  await sleep(800);   // past the button's double-click guard
+  await page.click("#go");   // Start a new call
+  await until(async () => !page.url().includes(first) && /\/c\/[a-f0-9]{12}\/$/.test(page.url()), 8000, "the page to move to the new call");
+  await until(async () => (await page.$eval("#go", (el) => el.textContent)) === "Start talking", 6000, "the new call's Start button");
+  const st = JSON.parse(await b.tool("call_status"));
+  check(st.call !== first && page.url().endsWith(`/c/${st.call}/`) && st.state === "created", "a fresh call, open, in this tab", `${first} -> ${st.call} (${st.state})`);
+  check(/^New call ready\./.test(await status(page)), "the new page says it is ready and how Claude joins", await status(page));
+  info("new call screenshots: " + await shots(page, "restart-new", "main, body"));
+
+  const next = b.tool("call_next", { wait_seconds: 30 });
+  await sleep(300);
+  await page.type("#typed", "What changed in the last commit?");
+  await page.keyboard.press("Enter");
+  const got = await next;
+  check(/^REQUEST r1 \(typed on the call page\):\n"What changed in the last commit\?"/.test(got), "a request typed on the new call reaches call_next", firstLine(got));
+  await b.tool("call_say", { id: "r1", text: "One file changed." });
+
+  await page.click("#go");   // Start talking on the new call
+  await until(async () => (await status(page)).startsWith("Connecting audio"), 8000, "the new voice session to open");
+  await live(page, { type: "session.started" });
+  await until(async () => JSON.parse(await b.tool("call_status")).state === "live", 6000, "the bridge to see the new call live");
+  check(true, "the new call went live");
 });
 
 /* ---------------------------------------------------------------- run -- */

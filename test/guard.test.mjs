@@ -118,7 +118,25 @@ test("bind + stop: blocks while the call is open and nothing listens, allows onc
     await page.post("state", { state: "closed", reason: "done" });
     await waiting;
     assert.equal((await runHook("stop", b.data, { session_id: "sess-A" })).out, "");
-    assert.ok(!fs.existsSync(path.join(b.data, "sessions", "sess-A.json")), "an ended call drops its binding");
+    assert.ok(fs.existsSync(path.join(b.data, "sessions", "sess-A.json")), "an ended call keeps its binding while the bridge lives");
+  } finally { b.stop(); }
+});
+
+test("stop: a call restarted from the ended page sends Claude back to call_next, once rebound", async () => {
+  const { b, page } = await boundCall("sess-R");
+  try {
+    await page.post("state", { state: "closed", reason: "done" });
+    assert.equal((await runHook("stop", b.data, { session_id: "sess-R" })).out, "", "ended: Claude may stop");
+    const r = await fetch(page.base + "restart", { method: "POST", headers: { cookie: page.cookie, "content-type": "application/json" }, body: "{}" });
+    assert.equal(r.status, 200);
+    const fresh = (await r.json()).url.match(/\/c\/([a-f0-9]{12})\//)[1];
+    const blocked = await runHook("stop", b.data, { session_id: "sess-R" });
+    assert.equal(blocked.json.decision, "block");
+    assert.match(blocked.json.reason, /started a new voice call from the call page[\s\S]*call_next/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(b.data, "sessions", "sess-R.json"), "utf8")).call, fresh, "rebound to the new call");
+    // The loop guard still holds on a restarted call Claude never touches.
+    for (let i = 0; i < 2; i++) assert.equal((await runHook("stop", b.data, { session_id: "sess-R" })).json.decision, "block");
+    assert.equal((await runHook("stop", b.data, { session_id: "sess-R" })).out, "");
   } finally { b.stop(); }
 });
 

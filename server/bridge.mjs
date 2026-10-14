@@ -26,7 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.6.4";
+export const VERSION = "0.6.5";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
@@ -177,10 +177,15 @@ const isOpen = (c) => c && c.state !== "ended";
 const launchUrl = (c) => `http://127.0.0.1:${port}/launch/${c.launch}`;
 const bridgeFile = () => path.join(BRIDGES_DIR, `${port}.json`);
 
+/* Every call this bridge has had. All of them belong to the one Claude session that runs this
+   bridge, so a hook bound to an earlier one may follow the port to a call the user restarted from
+   the page (see postRestart). */
+const pastIds = [];
+
 function writeBridgeFile(c) {
   try {
     fs.mkdirSync(BRIDGES_DIR, { recursive: true });
-    fs.writeFileSync(bridgeFile(), JSON.stringify({ port, call: c.id, hookToken: c.hookToken, pid: process.pid }), { mode: 0o600 });
+    fs.writeFileSync(bridgeFile(), JSON.stringify({ port, call: c.id, past: pastIds.slice(-20), hookToken: c.hookToken, pid: process.pid }), { mode: 0o600 });
     try { fs.chmodSync(bridgeFile(), 0o600); } catch {}
   } catch (e) { log("could not write the hook handover file: " + e.message); }
 }
@@ -444,7 +449,16 @@ function capLines(lines, cap, where) {
   return out;
 }
 
+/* The oldest ended call whose hand-off Claude has not collected: a call restarted from the page
+   while Claude was still busy must not swallow the previous call's hand-off. */
+function owedHandoff() {
+  let owed = null;
+  for (let p = call && call.prev; p; p = p.prev) if (!p.handedOff) owed = p;
+  return owed;
+}
+
 function endedResult(c) {
+  c.handedOff = true;
   const mins = minutesLive(c);
   /* A request whose action the user declined on the page is not unfinished work, and one whose
      approval the hang-up cut off still needs a yes. Say which is which. */
@@ -461,6 +475,9 @@ function endedResult(c) {
     "2. Do each item that was not fully done and answered on the call, as if the user had typed it in this chat. The call page is gone, so call_say and call_confirm no longer work: before anything destructive or outward-facing (deleting, force-pushing, deploying, sending a message or email, spending money, changing credentials or permissions), ask in this chat and wait for the answer, because it came from transcribed speech. Never redo something the user declined on the call.",
     "3. If the voice told the user something wrong, correct it.",
     "4. Then write the user a short report: what was done on the call, what you did after it, and anything still open.",
+    call && call !== c && isOpen(call)
+      ? "5. The user has since started a new call from the call page. After the report, call call_next and keep looping on the new call, as in /talk."
+      : "If the user later presses Start a new call on the call page, you will be told when you next stop; then loop on call_next again.",
     open.length ? `\nHanded to you but not answered on the call: ${open.join(", ")}` : "",
     uploadsSection(c),
     c.logFile ? `\nTranscript: ${c.logFile}` : "",
@@ -812,6 +829,7 @@ export async function handle(req, res) {
     case "/mute": return postMute(res, c, body);
     case "/cancel": return postCancel(res, c, body);
     case "/attachments/remove": return postRemoveUpload(res, c, body);
+    case "/restart": return byPage ? postRestart(res, c) : sendJson(res, 403, { error: "not your call" });
     default: return sendJson(res, 404, { error: "not found" });
   }
 }
@@ -837,7 +855,7 @@ function pageConfig(c) {
   const k = resolveKey();
   return {
     version: VERSION, model: MODEL, project: path.basename(process.cwd()),
-    focus: c.focus, state: c.state, endReason: c.endReason || null,
+    focus: c.focus, state: c.state, endReason: c.endReason || null, restarted: Boolean(c.restarted),
     keyPresent: Boolean(k.key), keySource: k.source, keyHint: keyHint(k.key), configFile: CONFIG_FILE,
     idleMinutes: IDLE_MIN, maxMinutes: MAX_MIN, pricePerMinute: PRICE_PER_MIN,
     ...claudeStatus(c),
@@ -1030,6 +1048,26 @@ function postState(res, c, body) {
     return sendJson(res, 200, { ok: true });
   }
   return sendJson(res, 400, { error: "state must be live, closed or reset" });
+}
+
+/* "Start a new call" on an ended call's page. Only the page that held the ended call can ask
+   (its cookie got it here), and it gets the new call's cookie in the same answer, so no link is
+   printed anywhere. The new call belongs to the same Claude session: call_next serves it, and the
+   Stop hook sends Claude back to call_next when it next stops (hooks/guard.mjs). */
+function postRestart(res, c) {
+  if (isOpen(c)) return sendJson(res, 409, { error: "This call is still open.", open: true });
+  const n = startCall(c.focus);
+  n.prev = c;
+  n.restarted = true;
+  n.launch = null;   // the cookie below is the way in; call_start makes a fresh link if asked
+  remember(n, "system", `started from the call page after call ${c.id} ended`);
+  log(`call ${n.id} started from the page of ended call ${c.id}`);
+  res.writeHead(200, {
+    ...SECURITY_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+    "set-cookie": `ttc_${n.id}=${n.secret}; HttpOnly; SameSite=Strict; Path=/c/${n.id}/`,
+  });
+  return res.end(JSON.stringify({ ok: true, url: `/c/${n.id}/` }));
 }
 
 function postDelegate(res, c, body) {
@@ -1594,6 +1632,7 @@ export const TOOLS = [
    once. Not once the call has ended: the hand-off says it, and its first line must stay first. */
 async function toolCall(name, args, ctx) {
   const result = await runTool(name, args, ctx);
+  if (result && result.ended) { delete result.ended; return result; }   // an older call's hand-off: its first line stays first
   if (!result || name === "call_start" || name === "call_status" || !call || !isOpen(call)) return result;
   const said = result.content[0].text;
   if (said.startsWith("Superseded:")) return result;   // Claude ignores this one, so it cannot carry news
@@ -1655,20 +1694,35 @@ export function callStartText({ url, opened, reopen = false, state = "", key = {
   ].filter(Boolean).join("\n");
 }
 
+function startCall(focus) {
+  pruneUploads();
+  const c = call = newCall(focus);
+  pastIds.push(c.id);
+  if (pastIds.length > 20) pastIds.shift();
+  remember(c, "system", `call started${c.focus ? " (focus: " + c.focus + ")" : ""}`);
+  later(c, START_GRACE_MIN * 60000, () => {
+    if (call === c && c.state === "created") endCall(`nobody pressed Start within ${START_GRACE_MIN} minutes`);
+  });
+  writeBridgeFile(c);
+  return c;
+}
+
 async function runTool(name, args, ctx) {
   args = args || {};
+  /* The user pressed Start a new call before Claude collected the last call's hand-off: that
+     hand-off comes first, exactly as it would have without the new call. */
+  const owed = name !== "call_start" && name !== "call_status" ? owedHandoff() : null;
+  if (owed) {
+    if (name === "call_next") return { ...endedResult(owed), ended: true };
+    if (name === "call_say") return { ...text("The call has already ended, so nothing was spoken. " + endedResult(owed).content[0].text), ended: true };
+    return { ...text("The call this belonged to has ended, so nothing was done on it. " + AFTER_END), ended: true };
+  }
   if (name === "call_start") {
     await ensureServer();
     let c = call;
     const reopen = Boolean(c && isOpen(c));
     if (!reopen) {
-      pruneUploads();
-      c = call = newCall(args.focus);
-      remember(c, "system", `call started${c.focus ? " (focus: " + c.focus + ")" : ""}`);
-      later(c, START_GRACE_MIN * 60000, () => {
-        if (call === c && c.state === "created") endCall(`nobody pressed Start within ${START_GRACE_MIN} minutes`);
-      });
-      writeBridgeFile(c);
+      c = startCall(args.focus);
     } else {
       // A fresh one-time link for the same call (the tab was closed, or the first link got used).
       c.launch = crypto.randomBytes(24).toString("base64url");

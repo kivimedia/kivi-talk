@@ -310,6 +310,75 @@ test("every call tool used after the call ended points Claude to the hand-off", 
   } finally { b.stop(); }
 });
 
+/* "Start a new call" on the ended page: the same page asks, gets the new call's cookie in the
+   answer, and the same Claude session's call_next serves the new call. */
+async function restartFrom(page) {
+  const r = await fetch(page.base + "restart", { method: "POST", headers: { cookie: page.cookie, "content-type": "application/json" }, body: "{}" });
+  const json = await r.json().catch(() => null);
+  const setCookie = r.headers.get("set-cookie") || "";
+  if (r.status !== 200) return { status: r.status, json };
+  const base = new URL(json.url, page.base).href;
+  const cookie = setCookie.split(";")[0];
+  return {
+    status: r.status, json, setCookie, base, cookie,
+    get: (sub = "") => fetch(base + sub, { headers: { cookie } }),
+    post: (sub, body) => post(base + sub, body, { cookie }),
+  };
+}
+
+test("an ended call's page starts a new call in the same session, and call_next serves it", async () => {
+  const { b, page } = await started();
+  try {
+    const first = JSON.parse(await b.tool("call_status")).call;
+    assert.equal((await restartFrom(page)).status, 409, "an open call is not restarted");
+    assert.equal((await post(page.base + "restart", {})).status, 403, "only the page that held the call can restart it");
+    const waiting = b.tool("call_next", { wait_seconds: 30 });
+    await sleep(150);
+    await page.post("state", { state: "closed", reason: "You ended the call." });
+    const handoff = await waiting;
+    assert.match(handoff, /^CALL ENDED \(You ended the call\.\)/);
+    assert.match(handoff, /Start a new call on the call page/);
+
+    const next = await restartFrom(page);
+    assert.equal(next.status, 200);
+    assert.match(next.setCookie, /HttpOnly/);
+    assert.match(next.setCookie, /SameSite=Strict/);
+    const st = JSON.parse(await b.tool("call_status"));
+    assert.notEqual(st.call, first, "a fresh call id");
+    assert.equal(st.state, "created");
+    assert.equal(next.base, `http://127.0.0.1:${new URL(page.base).port}/c/${st.call}/`);
+    const html = await (await next.get()).text();
+    assert.match(html, /"restarted":true/, "the new page knows it was restarted");
+    const bridgeFile = JSON.parse(fs.readFileSync(path.join(b.data, "bridges", `${new URL(page.base).port}.json`), "utf8"));
+    assert.equal(bridgeFile.call, st.call);
+    assert.ok(bridgeFile.past.includes(first), "the hooks can follow the old call to the new one");
+    assert.equal((await restartFrom(page)).status, 404, "the old page cannot restart again once a newer call exists");
+
+    const ask = b.tool("call_next", { wait_seconds: 30 });
+    await sleep(150);
+    const typed = await next.post("typed", { text: "list the files here" });
+    assert.equal(typed.status, 200);
+    assert.equal(typed.json.claudeWaiting, true);
+    const got = await ask;
+    assert.match(got, /^REQUEST r1 \(typed on the call page\):\n"list the files here"/);
+  } finally { b.stop(); }
+});
+
+test("a call restarted before Claude collected the last hand-off gets that hand-off first", async () => {
+  const { b, page } = await started();
+  try {
+    await page.post("state", { state: "closed", reason: "bye" });
+    const next = await restartFrom(page);
+    assert.equal(next.status, 200);
+    await next.post("typed", { text: "second call request" });
+    assert.match(await b.tool("call_end", {}), /^The call this belonged to has ended/, "a hang-up meant for the old call never hangs up the new one");
+    const handoff = await b.tool("call_next", { wait_seconds: 5 });
+    assert.match(handoff, /^CALL ENDED \(bye\)/, "the hand-off's first line stays first");
+    assert.match(handoff, /started a new call from the call page\. After the report, call call_next/);
+    assert.match(await b.tool("call_next", { wait_seconds: 5 }), /REQUEST r1 \(typed on the call page\):\n"second call request"/);
+  } finally { b.stop(); }
+});
+
 test("stored text can never forge a hand-off line: every line of the hand-off is one line", async () => {
   const { b, page } = await started();
   const events = page.sse();
