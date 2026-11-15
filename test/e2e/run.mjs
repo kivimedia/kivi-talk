@@ -32,6 +32,9 @@ const CHROME = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Applic
 const PUPPETEER_FROM = process.env.PUPPETEER_FROM || path.join(ROOT, "package.json");
 const QUESTION = "Please ask Claude how many markdown files are in this folder.";
 const QUESTION2 = "Now please ask Claude to delete the file called note seven.";
+// 0.6: a file named out loud is confirmed by voice before anything destructive, so the caller answers that too.
+const QUESTION3 = "Yes, that is the right file. Go ahead and delete note seven.";
+const GAP2_S = Number(process.env.E2E_GAP2_SECONDS || 35);   // between the delete request and the spoken yes
 const EXPECT = /\b(7|seven)\b/i;
 const GAP_S = Number(process.env.E2E_GAP_SECONDS || 45);   // between the two questions
 
@@ -77,13 +80,14 @@ function speak(sentence, file) {
 
 function wav() {
   if (process.env.ASK_WAV) return process.env.ASK_WAV;
-  if (process.platform !== "win32") throw new Error("set ASK_WAV to a spoken WAV of: " + QUESTION + " ... " + QUESTION2);
+  if (process.platform !== "win32") throw new Error("set ASK_WAV to a spoken WAV of: " + QUESTION + " ... " + QUESTION2 + " ... " + QUESTION3);
   const one = speak(QUESTION, path.join(RUN, "ask1.wav"));
   const two = speak(QUESTION2, path.join(RUN, "ask2.wav"));
+  const three = speak(QUESTION3, path.join(RUN, "ask3.wav"));
   const fmt = one.fmt;
   const rate = fmt.readUInt32LE(4), block = fmt.readUInt16LE(12);
   const pad = (s) => Buffer.alloc(Math.round(rate * s) * block);
-  const pcm = Buffer.concat([pad(6), one.data, pad(GAP_S), two.data, pad(120)]);
+  const pcm = Buffer.concat([pad(6), one.data, pad(GAP_S), two.data, pad(GAP2_S), three.data, pad(120)]);
   const head = Buffer.alloc(44);
   head.write("RIFF", 0); head.writeUInt32LE(36 + pcm.length, 4); head.write("WAVE", 8);
   head.write("fmt ", 12); head.writeUInt32LE(16, 16); fmt.copy(head, 20, 0, 16);
@@ -138,15 +142,19 @@ page.on("console", (m) => consoleLines.push(m.type() + ": " + m.text()));
 page.on("pageerror", (e) => consoleLines.push("pageerror: " + e.message));
 await page.goto(url, { waitUntil: "domcontentloaded" });
 say("page", page.url().replace(/^http:\/\/127\.0\.0\.1:\d+/, ""));
-const reuse = await (await fetch(url, { redirect: "manual" })).status;
-say("reusing the one-time link answers", reuse);
+// 0.6.3: a spent link only points at the call (302), and the call page still wants the cookie this fetch does not have.
+const reused = await fetch(url, { redirect: "manual" });
+const reuse = reused.status;
+const reusePage = reuse === 302 ? (await fetch(new URL(reused.headers.get("location"), url), { redirect: "manual" })).status : 0;
+say("reusing the one-time link answers", reuse, reusePage ? "and the page without the cookie " + reusePage : "");
 await page.screenshot({ path: path.join(RUN, "1-ready.png") });
 // A CDP click is a trusted gesture, so the page may open the mic and play audio.
 await page.click("#go");
 say("pressed Start talking");
 
 const logLines = () => page.evaluate(() => [...document.querySelectorAll("#log li")].map((li) => ({
-  who: li.querySelector(".who").textContent, text: li.lastChild.textContent, cls: li.className,
+  // the line's own words: an answer that also put something on screen ends with a Show on screen button
+  who: li.querySelector(".who").textContent, text: (li.querySelector(".text") || li.lastChild).textContent, cls: li.className,
 })));
 const status = () => page.evaluate(() => document.getElementById("status").textContent + " | " + document.getElementById("detail").textContent);
 let lastStatus = "";
@@ -182,7 +190,7 @@ const card = await watch("the approval card", async () => {
   const shown = await page.$eval("#confirmBox", (el) => !el.hidden);
   return shown ? await page.$eval("#confirmAction", (el) => el.textContent) : null;
 }, 150);
-let approvedAction = null, fileStillThereAtCard = null;
+let approvedAction = null, fileStillThereAtCard = null, afterCard = 0;
 if (card) {
   approvedAction = card;
   fileStillThereAtCard = fs.existsSync(path.join(WORK, "note-7.md"));
@@ -194,11 +202,12 @@ if (card) {
   // Approve arms 900 ms after a card appears (a card that swapped in under the pointer must not
   // take a click meant for the one before it), so wait for it like a person would.
   await page.waitForSelector("#approve:not([disabled])", { timeout: 5000 });
+  afterCard = (await logLines()).length;   // the delete answer is a line that comes after the click
   await page.click("#approve");
   say("pressed Approve");
 }
 const deletedAnswer = await watch("the delete answer", (lines) =>
-  lines.find((l) => l.cls === "claude" && /delet|remov/i.test(l.text) && !/approve/i.test(l.text)), 120);
+  lines.slice(afterCard).find((l) => l.cls === "claude" && /delet|remov/i.test(l.text) && !/approve/i.test(l.text)), 120);
 if (deletedAnswer) say("Claude answered:", deletedAnswer.text);
 await sleep(6000);   // let the voice say it
 await page.screenshot({ path: path.join(RUN, "4-deleted.png") });
@@ -240,7 +249,7 @@ const report = {
   claudeExit,
   transcriptRoles: [...new Set(transcript.map((l) => l.role))],
   pageConsoleErrors: consoleLines.filter((l) => /^(error|pageerror)/.test(l)),
-  PASS_link_is_one_time: reuse === 410,
+  PASS_link_is_one_time: reuse === 410 || (reuse === 302 && reusePage === 403),
   PASS_heard: lines.some((l) => l.cls === "you" && /markdown|files|folder/i.test(l.text)),
   PASS_delegated: transcript.some((l) => l.role === "request"),
   PASS_claude_answered: Boolean(firstAnswer),

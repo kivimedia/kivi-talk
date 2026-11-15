@@ -1930,3 +1930,73 @@ test("0.6.3: a tab refused because another tab is connecting cannot cancel that 
     assert.equal(oa.seen.filter((s) => s.url === "/v1/live/sessions").length, 1, "one paid voice session, ever");
   } finally { b.stop(); oa.close(); }
 });
+
+/* 0.6.6. 15-Nov-2026: Chrome 157 hung twice on Start talking; a clean profile of the same build ran a six minute call. */
+test("0.6.6: the call opens in its own window when a Chromium browser is there; the result says window and gives no link", () => {
+  const t = bridgeMod.callStartText;
+  const base = { url: "http://127.0.0.1:59892/launch/CODEcodeCODEcode", port: 59892, id: "abcdefabcdef", key: { key: KEY, source: "plugin setting" } };
+  const win = t({ ...base, opened: "window" });
+  assert.match(win, /its own small window, titled "Kivi Talk"/);
+  assert.match(win, /Give no link/);
+  assert.doesNotMatch(win, /launch\/CODE/);
+  assert.doesNotMatch(win, /tab titled/);
+  assert.match(win, /\[ttc-bridge\] port=59892 call=abcdefabcdef/);
+  assert.match(t({ ...base, opened: "tab" }), /tab titled "Kivi Talk"/);
+  const w = bridgeMod.appBrowserCandidates("win32", { ProgramFiles: "C:\\PF", "ProgramFiles(x86)": "C:\\PF86", LOCALAPPDATA: "C:\\LA" });
+  assert.equal(w[0], "C:\\PF\\Google\\Chrome\\Application\\chrome.exe");
+  assert.ok(w.findIndex((p) => p.endsWith("msedge.exe")) > w.findIndex((p) => p.endsWith("chrome.exe")), "Chrome before Edge");
+  assert.ok(bridgeMod.appBrowserCandidates("darwin", {}).every((p) => p.startsWith("/Applications/")));
+  assert.ok(bridgeMod.appBrowserCandidates("linux", { PATH: "/usr/bin:/snap/bin" }).includes("/usr/bin/chromium"));
+});
+
+test("0.6.6: a window that never appears does not strand the call: the result falls back to the one-time link", async () => {
+  // node itself stands in for a browser that starts and dies without opening the page (it rejects --app=...)
+  const b = startBridge({ TTC_NO_BROWSER: "", TTC_BROWSER: "window", TTC_APP_BROWSER: process.execPath, TTC_WINDOW_WAIT_MS: "700" });
+  try {
+    await b.init();
+    const out = await b.tool("call_start", { focus: "testing" });
+    assert.match(out, /could not open the browser/);
+    assert.match(out, /\/launch\//, "the unused one-time link is handed over");
+    assert.doesNotMatch(out, /its own small window/);
+  } finally { b.stop(); }
+});
+
+test("0.6.6: a page that was stuck is written down, and the hand-off says the silence was a freeze", async () => {
+  const { b, page } = await started();
+  try {
+    await page.post("state", { state: "live" });
+    assert.equal((await page.post("beat", {})).status, 200);
+    assert.equal((await page.post("beat", { stall: 12000 })).status, 200);   // stuck 12 s between two beats
+    await page.post("state", { state: "closed", reason: "hung up on the call page" });
+    const end = await b.tool("call_next", { wait_seconds: 5 });
+    assert.match(end, /CALL ENDED/);
+    assert.match(end, /stopped responding 1 time\(s\), about 12 s in all\./);
+    assert.match(end, /do not read that silence as nothing to say/);
+  } finally { b.stop(); }
+});
+
+test("0.6.6: a live page that goes quiet is marked frozen by the bridge itself, and marked back when it reports in again", async () => {
+  const { b, page } = await started({ TTC_BEAT_GAP_MS: "600" });
+  try {
+    await page.post("state", { state: "live" });
+    await sleep(1500);                                   // no beats: the watchdog has to notice by itself
+    await page.post("beat", {});
+    await page.post("state", { state: "closed", reason: "hung up on the call page" });
+    const end = await b.tool("call_next", { wait_seconds: 5 });
+    assert.match(end, /stopped responding 1 time\(s\)/);
+    assert.doesNotMatch(end, /still not responding when the call ended/);
+    const log = fs.readdirSync(path.join(b.data, "calls")).map((f) => fs.readFileSync(path.join(b.data, "calls", f), "utf8")).join("");
+    assert.match(log, /call page stopped responding \(no sign of life/);
+    assert.match(log, /call page responding again after/);
+  } finally { b.stop(); }
+});
+
+test("0.6.6: a call with no freeze says nothing about one", async () => {
+  const { b, page } = await started();
+  try {
+    await page.post("state", { state: "live" });
+    await page.post("beat", {});
+    await page.post("state", { state: "closed", reason: "hung up on the call page" });
+    assert.doesNotMatch(await b.tool("call_next", { wait_seconds: 5 }), /stopped responding/);
+  } finally { b.stop(); }
+});

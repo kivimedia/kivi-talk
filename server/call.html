@@ -315,6 +315,20 @@ button.small { padding: 6px 10px; font-size: 14px; }
     });
   }
 
+  /* A sign of life every two seconds while the call is live, with how long the page itself was stuck since the last one.
+     Without it the bridge cannot tell a frozen page from a quiet user (0.6.6). */
+  var beatTimer = 0, beatLast = 0;
+  function startBeats() {
+    clearInterval(beatTimer);
+    beatLast = Date.now();
+    beatTimer = setInterval(function () {
+      var now = Date.now(), stall = now - beatLast - 2000;
+      beatLast = now;
+      if (phase !== "live") { clearInterval(beatTimer); return; }
+      api("/beat", stall >= 3000 ? { stall: stall } : {}).catch(noop);
+    }, 2000);
+  }
+
   function mmss(ms) {
     var s = Math.max(0, Math.floor(ms / 1000));
     return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
@@ -662,6 +676,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
       startedAt = Date.now();
       lastActivity = startedAt;
       api("/state", { state: "live" }).catch(noop);
+      startBeats();
       /* Live has no response.create to make it speak first; an instruction append is how it is
          told to open, and it only counts once the session is actually up. */
       instruct("Greet the user now in one short sentence: say Claude is listening and ask what to work on. Then stop and listen.");

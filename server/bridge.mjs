@@ -26,7 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.6.5";
+export const VERSION = "0.6.6";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
@@ -68,6 +68,8 @@ const FILE_MAX = 25 * 1024 * 1024;
 const SAY_FILES_MAX = 10;
 const PENDING_MAX = 20;
 const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+// The call window's own browser profile (0.6.6): nothing of the user's everyday browser lives in it.
+const BROWSER_DIR = path.join(DATA_DIR, "browser");
 const UPLOAD_KEEP_MS = 7 * 86400000;
 const NO_MESSAGE = "(no message: the user shared file(s) on the call page)";
 
@@ -479,6 +481,7 @@ function endedResult(c) {
       ? "5. The user has since started a new call from the call page. After the report, call call_next and keep looping on the new call, as in /talk."
       : "If the user later presses Start a new call on the call page, you will be told when you next stop; then loop on call_next again.",
     open.length ? `\nHanded to you but not answered on the call: ${open.join(", ")}` : "",
+    freezeNote(c),
     uploadsSection(c),
     c.logFile ? `\nTranscript: ${c.logFile}` : "",
   ].filter((s, i) => s || i === 1).join("\n");
@@ -795,7 +798,7 @@ export async function handle(req, res) {
       // Asking Claude for a fresh link to an ended call would only start a new one: say it is over.
       if (!isOpen(c)) return sendNote(res, 410, ...CALL_ENDED_NOTE);
       return sendNote(res, 403, "Open the call from Claude",
-        "This page only opens through the one-time link Claude gives you. Ask Claude to open the call page again.");
+        "The call lives in the Kivi Talk window Claude opened, or behind the one-time link Claude gave you. If that window is gone, ask Claude to open the call page again.");
     }
     return sendJson(res, 403, { error: "not your call" });
   }
@@ -827,6 +830,7 @@ export async function handle(req, res) {
     case "/notify": return postNotify(res, c, body);
     case "/confirm": return postConfirm(res, c, body);
     case "/mute": return postMute(res, c, body);
+    case "/beat": return postBeat(res, c, body);
     case "/cancel": return postCancel(res, c, body);
     case "/attachments/remove": return postRemoveUpload(res, c, body);
     case "/restart": return byPage ? postRestart(res, c) : sendJson(res, 403, { error: "not your call" });
@@ -997,8 +1001,63 @@ async function postLive(res, c, body) {
   c.liveTriedAt = Date.now();
   if (c.state === "created") c.state = "connecting";
   remember(c, "system", `voice session ${c.liveId || "?"} opened on ${MODEL}`);
+  {
+    /* The page has the session's answer and goes live within seconds, or gives the attempt up (state "reset"). Neither
+       after half a minute means the page, or its whole browser, is stuck. */
+    const attempt = c.liveAttempt;
+    later(c, 30000, () => {
+      if (!isOpen(c) || c.state === "live" || c.liveAttempt !== attempt || c.frozenAt) return;
+      c.frozenAt = Date.now() - 30000;
+      c.freezes = (c.freezes || 0) + 1;
+      remember(c, "system", "call page stopped responding: the voice session opened 30 s ago and the page never went live");
+    });
+  }
   pushStatus();
   return sendJson(res, 200, { sdp: j.transport.sdp, id: c.liveId, attempt: c.liveAttempt, model: MODEL });
+}
+
+/* The page reports in every two seconds while the call is live (0.6.6). A page whose browser hung looks, from here, exactly
+   like a user who said nothing; the gap in these beats is what tells the two apart. On 15-Nov-2026 two silent three-minute
+   calls were a frozen Chrome, and nothing in the transcript said so. */
+const BEAT_GAP_MS = Number(ENV.TTC_BEAT_GAP_MS) || 10000;
+function pageBack(c, now) {
+  if (!c.frozenAt) return;
+  c.frozenMs = (c.frozenMs || 0) + (now - c.frozenAt);
+  remember(c, "system", `call page responding again after ${Math.round((now - c.frozenAt) / 1000)} s`);
+  c.frozenAt = 0;
+}
+function postBeat(res, c, body) {
+  const now = Date.now();
+  if (c.frozenAt) pageBack(c, now);
+  else {
+    // The page was stuck between two beats and came back by itself, under the watchdog's gap.
+    const stall = Math.round(Number(body.stall) || 0);
+    if (stall >= 3000 && stall < 3600000) {
+      c.freezes = (c.freezes || 0) + 1;
+      c.frozenMs = (c.frozenMs || 0) + stall;
+      remember(c, "system", `call page stalled for ${Math.round(stall / 1000)} s`);
+    }
+  }
+  c.beatAt = now;
+  return sendJson(res, 200, { ok: true });
+}
+function watchBeats(c) {
+  later(c, Math.min(3000, Math.max(250, BEAT_GAP_MS / 2)), () => {
+    if (!isOpen(c) || c.state !== "live") return;
+    if (!c.frozenAt && c.beatAt && Date.now() - c.beatAt > BEAT_GAP_MS) {
+      c.frozenAt = c.beatAt;
+      c.freezes = (c.freezes || 0) + 1;
+      remember(c, "system", `call page stopped responding (no sign of life for ${Math.round((Date.now() - c.beatAt) / 1000)} s)`);
+    }
+    watchBeats(c);
+  });
+}
+// For the end-of-call hand-off: silence on a frozen page is not "nothing to say".
+export function freezeNote(c, now = Date.now()) {
+  if (!c.freezes) return "";
+  const s = Math.round(((c.frozenMs || 0) + (c.frozenAt ? now - c.frozenAt : 0)) / 1000);
+  return `\nThe call page stopped responding ${c.freezes} time(s), about ${s} s in all${c.frozenAt ? ", and was still not responding when the call ended" : ""}. `
+    + "While it was frozen the user could not be heard: do not read that silence as nothing to say. Tell them the call page froze, and ask what they wanted.";
 }
 
 function postState(res, c, body) {
@@ -1008,6 +1067,9 @@ function postState(res, c, body) {
       c.state = "live";
       c.liveAt = c.liveAt || Date.now();
       remember(c, "system", "voice live");
+      pageBack(c, Date.now());   // it had been marked as never going live
+      c.beatAt = Date.now();
+      watchBeats(c);
       // The hard ceiling is also enforced here, in case the page's own timer never fires.
       later(c, (MAX_MIN + 1) * 60000, () => { push({ type: "end", reason: "maximum call length" }); later(c, 15000, () => endCall("maximum call length")); });
       pushStatus();
@@ -1513,24 +1575,75 @@ function ensureServer() {
 
 /* ------------------------------------------------------------- browser -- */
 
-function openBrowser(url) {
-  if (ENV.TTC_NO_BROWSER === "1") return false;
+/* The call gets its own small window in its own browser profile, apart from the user's everyday browser (0.6.6). A main
+   browser weighed down by tabs and extensions can hang the moment a call starts real-time audio, and it must not take the
+   call down with it: on 15-Nov-2026 Chrome 157 hung twice on Start talking, while a clean profile of the same build ran a
+   six minute call. That needs a Chromium-family browser. Without one the page opens as a tab in the default browser, as it
+   always did.
+     TTC_BROWSER=default   always the default browser's tab        TTC_BROWSER=window   the window or nothing (tests)
+     TTC_APP_BROWSER       a Chromium-family browser to use instead of the ones looked for */
+export function appBrowserCandidates(platform = process.platform, env = process.env) {
+  if (platform === "win32") {
+    const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA].filter(Boolean);
+    return [...roots.map((r) => path.win32.join(r, "Google", "Chrome", "Application", "chrome.exe")),
+      ...roots.map((r) => path.win32.join(r, "Microsoft", "Edge", "Application", "msedge.exe"))];
+  }
+  if (platform === "darwin") {
+    return ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium"];
+  }
+  const names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"];
+  return String(env.PATH || "").split(":").filter(Boolean).flatMap((d) => names.map((n) => path.posix.join(d, n)));
+}
+function findAppBrowser() {
+  if (ENV.WSL_DISTRO_NAME) return null;   // a Windows browser cannot use a profile folder inside WSL
+  for (const p of ENV.TTC_APP_BROWSER ? [ENV.TTC_APP_BROWSER] : appBrowserCandidates()) {
+    try { if (fs.statSync(p).isFile()) return p; } catch {}
+  }
+  return null;
+}
+// The browser gets no copy of the key: strip anything that could carry it.
+function browserEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^CLAUDE_PLUGIN_OPTION_|OPENAI|^TTC_/i.test(k)) delete env[k];
+  }
+  return env;
+}
+function openWindow(url) {
+  const exe = findAppBrowser();
+  if (!exe) return false;
+  try {
+    fs.mkdirSync(BROWSER_DIR, { recursive: true, mode: 0o700 });
+    const extra = String(ENV.TTC_APP_BROWSER_ARGS || "").split(/\s+/).filter(Boolean);
+    const args = [`--app=${url}`, `--user-data-dir=${BROWSER_DIR}`, "--window-size=480,860", "--no-first-run",
+      "--no-default-browser-check", "--disable-extensions", "--disable-background-mode", ...extra];
+    // windowsHide would start the browser's own window hidden, so it is off here.
+    const p = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false, env: browserEnv() });
+    p.on("error", () => {});
+    p.unref();
+    return true;
+  } catch { return false; }
+}
+function openTab(url) {
   try {
     let cmd, args;
     if (process.platform === "win32") { cmd = "rundll32"; args = ["url.dll,FileProtocolHandler", url]; }
     else if (process.platform === "darwin") { cmd = "open"; args = [url]; }
     else if (ENV.WSL_DISTRO_NAME) { cmd = "cmd.exe"; args = ["/c", "start", "", url]; }
     else { cmd = "xdg-open"; args = [url]; }
-    // The browser gets no copy of the key: strip anything that could carry it.
-    const env = { ...process.env };
-    for (const k of Object.keys(env)) {
-      if (/^CLAUDE_PLUGIN_OPTION_|OPENAI|^TTC_/i.test(k)) delete env[k];
-    }
-    const p = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true, env });
+    const p = spawn(cmd, args, { detached: true, stdio: "ignore", windowsHide: true, env: browserEnv() });
     p.on("error", () => {});
     p.unref();
     return true;
   } catch { return false; }
+}
+// "window" (its own window and profile), "tab" (the default browser), or false.
+function openBrowser(url) {
+  if (ENV.TTC_NO_BROWSER === "1") return false;
+  if (ENV.TTC_BROWSER !== "default" && openWindow(url)) return "window";
+  if (ENV.TTC_BROWSER === "window") return false;
+  return openTab(url) ? "tab" : false;
 }
 
 /* ----------------------------------------------------------------- mcp -- */
@@ -1679,7 +1792,10 @@ function untoldStops(c) {
 export function callStartText({ url, opened, reopen = false, state = "", key = { key: "" }, port: p, id }) {
   return [
     reopen ? `The call was already open (${state}); ${opened ? "its page was opened again" : "this is a fresh link to its page"}.` : "",
-    ...(opened ? [
+    ...(opened === "window" ? [
+      `The call opened in its own small window, titled "Kivi Talk" (its own browser profile, apart from the user's everyday browser). That window is the call.`,
+      "In one short line, tell the user to press Start talking in the Kivi Talk window. Give no link: the call lives in that window, and its address opened in another browser does not open it. If the user cannot find the window, call call_start again to open it once more.",
+    ] : opened ? [
       `The call page opened in the user's browser, in a tab titled "Kivi Talk". That tab is the call.`,
       `In one short line, tell the user to press Start talking in the Kivi Talk tab. If you give a link, give only this one, exactly as written: http://127.0.0.1:${p}/c/${id}/`,
     ] : [
@@ -1729,7 +1845,14 @@ async function runTool(name, args, ctx) {
     }
     c.lastLoopAt = Date.now();
     const url = launchUrl(c);
-    const opened = openBrowser(url);
+    let opened = openBrowser(url);
+    if (opened === "window") {
+      /* The window redeems the one-time code within a second or two. If it still has not, it never appeared (a policy, a
+         broken install): the same unused link goes to the default browser instead. */
+      const wait = Number(ENV.TTC_WINDOW_WAIT_MS) || 10000;
+      for (let t = 0; t < wait && c.launch; t += 200) await new Promise((r) => setTimeout(r, 200));
+      if (c.launch) opened = ENV.TTC_BROWSER === "window" ? false : (openTab(url) ? "tab" : false);
+    }
     if (ENV.TTC_URL_FILE) { try { fs.writeFileSync(ENV.TTC_URL_FILE, url); } catch {} }
     return text(callStartText({ url, opened, reopen, state: c.state, key: resolveKey(), port, id: c.id }));
   }

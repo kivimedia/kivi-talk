@@ -148,3 +148,12 @@ or two of gpt-live-1.
 
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The licence does not cover the
 Kivi Talk or Kivi Media names.
+
+## The call window
+
+From 0.6.6 the call opens in its own small window, in its own browser profile, when Chrome, Edge or Chromium is installed.
+Your everyday browser, with its tabs and extensions, is not involved: if it is slow or hangs, the call keeps going. The first
+call of a session asks for the microphone in that window. Set `TTC_BROWSER=default` to keep the old behaviour (a tab in your
+default browser), or `TTC_APP_BROWSER` to the path of another Chromium-family browser. The page also reports a sign of life
+every two seconds, so a frozen page is written into the transcript and Claude is told the silence was a freeze.
+

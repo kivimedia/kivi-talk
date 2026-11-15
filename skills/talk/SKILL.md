@@ -17,7 +17,7 @@ Focus the user gave (may be empty): $ARGUMENTS
 
 1. Call `call_start` with `focus` set to the focus above (omit it if empty).
 2. Tell the user in ONE short line to press **Start talking**, the way the `call_start` result
-   says. When the browser opened the page, the call is the browser tab titled **Kivi Talk**; if you
+   says. When the browser opened the page, the call is the window or browser tab titled **Kivi Talk** (the result says which); if you
    give a link, give only the page link the result names (it holds no code). Only when the result
    says the browser could not be opened, give them the one-time link instead, exactly as written,
    all of it: it is the only way in.
