@@ -4,7 +4,7 @@ Talk out loud to the Claude Code session you are in. Voice for Claude Code, powe
 GPT-Live.
 
 Type `/talk`, press **Start talking** on the page that opens, and speak. A voice model
-(OpenAI **gpt-live-1**, on your own OpenAI key) listens and talks back. Everything you ask for is
+(OpenAI **gpt-live-1.1**, on your own OpenAI key) listens and talks back. Everything you ask for is
 handed to **your Claude session**, which does the work with its own tools, in its own window,
 under its own permission rules, and answers out loud.
 
@@ -69,7 +69,7 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
 
 ## What it costs
 
-- **OpenAI**: gpt-live-1 bills per minute while a call is live (about $0.05 a minute at the time
+- **OpenAI**: gpt-live-1.1 bills per minute while a call is live (about $0.05 a minute at the time
   of writing, so about $3 an hour). The call page shows the running estimate. Calls hang up by
   themselves after 5 quiet minutes and after 60 minutes in total.
 - **Claude**: the work is done by your normal Claude Code session and counts like typed prompts.
@@ -77,7 +77,7 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
 ## How it works
 
 ```
- you ── mic ──► call page (localhost) ── WebRTC ──► OpenAI gpt-live-1
+ you ── mic ──► call page (localhost) ── WebRTC ──► OpenAI gpt-live-1.1
                      ▲   │                               │
                      │   └── "the user asked X" ◄── delegation
                      │            │
@@ -101,7 +101,7 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TTC_VOICE` | OpenAI's default | Voice name for gpt-live-1 |
+| `TTC_VOICE` | OpenAI's default | Voice name for gpt-live-1.1 |
 | `TTC_LANGUAGE` | match the user | Force a spoken language, e.g. `Hebrew` |
 | `TTC_IDLE_MINUTES` | `5` | Hang up after this many quiet minutes |
 | `TTC_MAX_MINUTES` | `60` | Hard limit on one call |
@@ -142,7 +142,7 @@ claude --plugin-dir .                 # try it without installing
 
 The end-to-end test plays a spoken question into a headless Chrome fake microphone, runs a real
 `claude -p` session with the plugin, and checks that the answer is spoken back. It uses a minute
-or two of gpt-live-1.
+or two of gpt-live-1.1.
 
 ## Licence
 

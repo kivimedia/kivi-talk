@@ -6,7 +6,7 @@
  *   - http:  127.0.0.1 on a random port, serving the call page and its API under /c/<call id>/,
  *            behind a cookie the browser only gets by redeeming a one-time launch link.
  *
- * The session that started this process IS the brain. OpenAI gpt-live-1 is only the ear and
+ * The session that started this process IS the brain. OpenAI gpt-live-1.1 is only the ear and
  * the mouth: when it wants work done it emits session.delegation.created, the page posts the
  * request here, call_next hands it to Claude, and call_say sends the answer back to the page,
  * which gives it to the voice as session.commentary.append.
@@ -26,12 +26,12 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.6.6";
+export const VERSION = "0.6.7";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
 const OPENAI_BASE = (ENV.TTC_OPENAI_BASE || "https://api.openai.com").replace(/\/+$/, "");
-const MODEL = ENV.TTC_MODEL || "gpt-live-1";
+const MODEL = ENV.TTC_MODEL || "gpt-live-1.1"; // 0.6.7: GPT-Live-1.1 (open to developers 19-Nov-2026), same session shape; TTC_MODEL=gpt-live-1 goes back
 const VOICE = (ENV.TTC_VOICE || "").trim();
 const LANGUAGE = (ENV.TTC_LANGUAGE || "").trim();
 const IDLE_MIN = num(ENV.TTC_IDLE_MINUTES, 5);
@@ -1669,7 +1669,7 @@ export function instructMode(args) {
 export const TOOLS = [
   {
     name: "call_start",
-    description: "Start a voice call with the user. Opens a call page in their browser (microphone + OpenAI gpt-live-1 voice). After this, loop on call_next until it reports the call ended.",
+    description: "Start a voice call with the user. Opens a call page in their browser (microphone + OpenAI gpt-live-1.1 voice). After this, loop on call_next until it reports the call ended.",
     inputSchema: {
       type: "object",
       properties: {

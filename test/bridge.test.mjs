@@ -738,7 +738,7 @@ test("/live proxies the offer with the key server-side and returns only the answ
     const call = oa.seen.find((s) => s.url === "/v1/live/sessions");
     assert.equal(call.auth, "Bearer " + KEY);
     const sent = JSON.parse(call.body);
-    assert.equal(sent.session.model, "gpt-live-1");
+    assert.equal(sent.session.model, "gpt-live-1.1");
     assert.deepEqual(sent.session.delegation, { type: "client" });
     assert.equal(sent.session.store, false);
     assert.equal(sent.session.audio.output.voice, "marin");
@@ -791,7 +791,7 @@ test("/key checks the key with OpenAI before saving it, and saves it only on dis
     assert.ok(!ok.text.includes(KEY));
     const saved = JSON.parse(fs.readFileSync(path.join(b.data, "config.json"), "utf8"));
     assert.equal(saved.openai_api_key, KEY);
-    assert.equal(oa.seen.at(-1).url, "/v1/models/gpt-live-1");
+    assert.equal(oa.seen.at(-1).url, "/v1/models/gpt-live-1.1");
     assert.equal(JSON.parse(await b.tool("call_status")).keySource, "saved on this computer");
   } finally { b.stop(); oa.close(); }
   const oaBad = await mockOpenAI({ modelStatus: 401 });
