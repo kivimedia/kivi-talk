@@ -203,7 +203,7 @@ function later(c, ms, fn) {
 }
 
 function remember(c, role, text) {
-  const line = { at: new Date().toISOString(), role, text: String(text || "").slice(0, 4000) };
+  const line = { at: new Date().toISOString(), role, text: nodash(text || "").slice(0, 4000) };
   if (role === "user") {
     // Handed over before its own transcript post landed: this is that line.
     const k = norm(line.text), owed = c.pendingHanded.get(k) || 0;
@@ -383,7 +383,9 @@ function deliver(c, r) {
    25,000-token cap on one tool result, and ordered so that what to do and what never reached
    Claude come first: if anything is cut, it is old small talk, never the work. */
 const HANDOFF_TOKENS = 18000;
-const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+/* No em or en dashes in anything the call keeps: the voice model writes them in its transcript. */
+export const nodash = (s) => String(s == null ? "" : s).replace(/\s*[—–]\s*/g, " - ");
+const norm = (s) => nodash(s).toLowerCase().replace(/\s+/g, " ").trim();
 /* Every hand-off line is ONE line: stored text (a quoted email in an approval, a pasted
    request) must never start a new line that looks like one of the bridge's own. */
 const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
@@ -621,6 +623,7 @@ export function voiceInstructions(focus) {
     "- The user can share files and screenshots on the call page. You cannot see them; Claude can. Hand anything about them to Claude.",
     "- If the user cancels while Claude works, the page stops that work; just say \"Cancelled.\"",
     "- Keep every reply short. This is a spoken conversation.",
+    "- Never use em dashes or en dashes in anything you say or write. Use a plain hyphen, a comma or a new sentence instead.",
     "- Listening mode: only when you are told you are in listening mode, do not delegate or reply on a pause alone, however long; the user is dictating and pauses to think. Stay silent until an explicit stop cue (\"go ahead\", \"that's it\", \"over to you\", or a direct question to you), then treat everything said since entering the mode as one turn. Leave the mode after a stop cue or when told to resume normally. Never enter it on your own.",
     LANGUAGE ? `- Speak ${LANGUAGE}.` : "- Reply in the language the user speaks.",
     focus ? `\nThe user started this call to work on: ${focus}` : "",

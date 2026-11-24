@@ -270,6 +270,9 @@ button.small { padding: 6px 10px; font-size: 14px; }
     $("detail").textContent = detail || "";
   }
 
+  /* No em or en dashes anywhere on the page: the voice model writes them in its own transcript. */
+  function nodash(s) { return String(s == null ? "" : s).replace(/\s*[—–]\s*/g, " - "); }
+
   function addLine(who, text, cls) {
     var li = document.createElement("li");
     li.className = cls || "";
@@ -278,7 +281,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     b.textContent = who;
     var t = document.createElement("span");
     t.className = "text";
-    t.textContent = text;
+    t.textContent = nodash(text);
     li.appendChild(b);
     li.appendChild(t);
     var log = $("log");
@@ -303,7 +306,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     render();
   }
 
-  function showInterim(who, text) { $("interim").textContent = who + ": " + text; }
+  function showInterim(who, text) { $("interim").textContent = who + ": " + nodash(text); }
   function clearInterim() { $("interim").textContent = ""; }
 
   function api(p, body, keepalive) {
