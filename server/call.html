@@ -249,6 +249,51 @@ button.small { padding: 6px 10px; font-size: 14px; }
   function noop() {}
 
   var pc = null, dc = null, mic = null, audioEl = null, es = null;
+  /* Playback signal (0.6.9): when the voice is actually sounding, measured on the audio itself, so the
+     bridge can tell a meeting notetaker that these are Claude's words and not the user's. Only when
+     the user set it up (CFG.playbackSignal); nothing leaves this page but "start" and "end". */
+  var voiceCtx = null, voiceTimer = 0, voiceOn = false, voiceLoud = 0, voiceQuietSince = 0;
+  var VOICE_LEVEL = 0.012, VOICE_ON_FRAMES = 2, VOICE_OFF_MS = 700;
+  function voiceSignal(state) {
+    if (voiceOn === (state === "start")) return;
+    voiceOn = state === "start";
+    api("/playback", { state: state }, state === "end").catch(noop);
+  }
+  function watchVoice(stream) {
+    if (!CFG.playbackSignal || !voiceCtx || !stream) return;
+    clearInterval(voiceTimer);
+    var an, buf;
+    try {
+      var src = voiceCtx.createMediaStreamSource(stream);
+      an = voiceCtx.createAnalyser();
+      an.fftSize = 1024;
+      src.connect(an);
+      buf = new Float32Array(an.fftSize);
+      if (voiceCtx.state === "suspended") voiceCtx.resume().catch(noop);
+    } catch (e) { return; }
+    voiceTimer = setInterval(function () {
+      an.getFloatTimeDomainData(buf);
+      var sum = 0;
+      for (var i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      var level = Math.sqrt(sum / buf.length), now = Date.now();
+      if (level >= VOICE_LEVEL) {
+        voiceQuietSince = 0;
+        if (++voiceLoud >= VOICE_ON_FRAMES) voiceSignal("start");
+      } else {
+        voiceLoud = 0;
+        if (!voiceQuietSince) voiceQuietSince = now;
+        if (voiceOn && now - voiceQuietSince >= VOICE_OFF_MS) voiceSignal("end");
+      }
+    }, 50);
+  }
+  function stopVoiceWatch() {
+    clearInterval(voiceTimer);
+    voiceTimer = 0;
+    voiceLoud = 0;
+    voiceQuietSince = 0;
+    if (voiceOn) voiceSignal("end");
+    if (voiceCtx) { try { voiceCtx.close(); } catch (e) {} voiceCtx = null; }
+  }
   var phase = "idle";                   // idle | connecting | live | closing | ended
   var startedAt = 0, lastActivity = 0, usage = null, warnedMax = false;
   var closeTimer = null, connectTimer = null, closingReason = "";
@@ -621,6 +666,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     // Created inside the click, so the browser lets it play without another gesture.
     audioEl = new Audio();
     audioEl.autoplay = true;
+    if (CFG.playbackSignal && window.AudioContext) { try { voiceCtx = new AudioContext(); } catch (e) { voiceCtx = null; } }
     try {
       setStatus("Asking for your microphone...", "Allow microphone access if the browser asks.");
       mic = await navigator.mediaDevices.getUserMedia({
@@ -629,7 +675,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
       if (phase !== "connecting") { teardown(); return; }
       setStatus("Connecting to OpenAI " + CFG.model + "...", "Setting up the audio link.");
       pc = new RTCPeerConnection();
-      pc.ontrack = function (e) { audioEl.srcObject = e.streams[0]; audioEl.play().catch(noop); };
+      pc.ontrack = function (e) { audioEl.srcObject = e.streams[0]; audioEl.play().catch(noop); watchVoice(e.streams[0]); };
       /* "disconnected" is a blip that usually recovers by itself; only "failed" is final. */
       pc.onconnectionstatechange = function () {
         if (pc && pc.connectionState === "failed") hangUp("The voice connection failed.");
@@ -1005,6 +1051,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
   }
 
   function teardown() {
+    stopVoiceWatch();
     if (mic) { mic.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); mic = null; }
     if (dc) { try { dc.close(); } catch (e) {} dc = null; }
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }

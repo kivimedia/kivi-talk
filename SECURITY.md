@@ -14,6 +14,10 @@ commands. That is the point of it, and it is also why the defaults below exist.
 | Short generic notes such as "Claude put details on the user's screen" or "the user attached 2 files", never the content | Files you share, saved in the plugin data folder under `uploads/<call id>/` (owner-only permissions on macOS and Linux), kept after the call so Claude can finish with them, and deleted after 7 days, at the start of a later call |
 | | Call transcripts (`calls/*.jsonl` in the plugin data folder), only if you turn them on. What is on screen is never written to them. |
 
+Only if you set up the playback signal (off by default, see the README): the moment the voice
+starts and stops playing, and the name you gave it, go to the one address you chose. No words,
+audio or file ever go there.
+
 When a call ends, the whole conversation (what the microphone heard, what the voice said, what
 Claude said) is handed to your Claude session so Claude can finish what you asked for. That puts
 it in the session like anything you type: Claude Code's own session log on your computer, and

@@ -26,7 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.6.8";
+export const VERSION = "0.6.9";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
@@ -72,6 +72,29 @@ const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
 const BROWSER_DIR = path.join(DATA_DIR, "browser");
 const UPLOAD_KEEP_MS = 7 * 86400000;
 const NO_MESSAGE = "(no message: the user shared file(s) on the call page)";
+
+/* Playback signal (0.6.9, off unless set up): when the voice starts and stops playing, post just
+   that ({state, call, at, speaker}, never a word of what was said) to one address the user names.
+   Made for a meeting notetaker: when the user talks to Kivi Talk with a Zoom call open, the voice
+   goes out through their own meeting audio, and the notetaker would otherwise write Claude's words
+   under the user's name. Set it in config.json as
+     "playbackWebhook": { "url": "https://...", "token": "...", "speaker": "Your Name As Shown In The Meeting" }
+   or with TTC_PLAYBACK_WEBHOOK_URL, TTC_PLAYBACK_WEBHOOK_TOKEN and TTC_PLAYBACK_SPEAKER. */
+const PLAYBACK_TIMEOUT_MS = 4000;
+function playbackWebhook() {
+  const cfg = readConfig().playbackWebhook || {};
+  const url = String(ENV.TTC_PLAYBACK_WEBHOOK_URL || cfg.url || "").trim();
+  if (!url) return null;
+  let u;
+  try { u = new URL(url); } catch { return null; }
+  const local = u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+  if (u.protocol !== "https:" && !local) return null;
+  return {
+    url: u.toString(),
+    token: String(ENV.TTC_PLAYBACK_WEBHOOK_TOKEN || cfg.token || "").trim(),
+    speaker: String(ENV.TTC_PLAYBACK_SPEAKER || cfg.speaker || "").trim().slice(0, 80),
+  };
+}
 
 function realDir(s) {
   const v = String(s || "").trim();
@@ -271,6 +294,7 @@ function endCall(reason, usage) {
   if (!c || c.state === "ended") return;
   c.state = "ended";
   c.endedAt = Date.now();
+  if (c.playing) { c.playing = false; const hook = playbackWebhook(); if (hook) sendPlayback(c, hook, "end"); }
   c.endReason = String(reason || "ended");
   if (usage) c.usage = usage;
   for (const t of c.timers) clearTimeout(t);
@@ -834,6 +858,7 @@ export async function handle(req, res) {
     case "/confirm": return postConfirm(res, c, body);
     case "/mute": return postMute(res, c, body);
     case "/beat": return postBeat(res, c, body);
+    case "/playback": return postPlayback(res, c, body);
     case "/cancel": return postCancel(res, c, body);
     case "/attachments/remove": return postRemoveUpload(res, c, body);
     case "/restart": return byPage ? postRestart(res, c) : sendJson(res, 403, { error: "not your call" });
@@ -865,6 +890,7 @@ function pageConfig(c) {
     focus: c.focus, state: c.state, endReason: c.endReason || null, restarted: Boolean(c.restarted),
     keyPresent: Boolean(k.key), keySource: k.source, keyHint: keyHint(k.key), configFile: CONFIG_FILE,
     idleMinutes: IDLE_MIN, maxMinutes: MAX_MIN, pricePerMinute: PRICE_PER_MIN,
+    playbackSignal: Boolean(playbackWebhook()),
     ...claudeStatus(c),
   };
 }
@@ -1029,6 +1055,36 @@ function pageBack(c, now) {
   remember(c, "system", `call page responding again after ${Math.round((now - c.frozenAt) / 1000)} s`);
   c.frozenAt = 0;
 }
+function postPlayback(res, c, body) {
+  const state = String(body.state || "");
+  if (state !== "start" && state !== "end") return sendJson(res, 400, { error: "state must be start or end" });
+  const hook = playbackWebhook();
+  if (!hook) return sendJson(res, 200, { ok: true, forwarded: false });
+  if (state === "start" && (!isOpen(c) || c.playing)) return sendJson(res, 200, { ok: true, forwarded: false });
+  if (state === "end" && !c.playing) return sendJson(res, 200, { ok: true, forwarded: false });
+  c.playing = state === "start";
+  sendPlayback(c, hook, state);
+  return sendJson(res, 200, { ok: true, forwarded: true });
+}
+/* One after the other per call, so an end can never overtake its own start. Never retried: a late
+   signal is a wrong signal. */
+function sendPlayback(c, hook, state) {
+  const payload = JSON.stringify({ source: "kivi-talk", state, call: c.id, at: Date.now(), ...(hook.speaker ? { speaker: hook.speaker } : {}) });
+  c.playbackChain = (c.playbackChain || Promise.resolve()).then(async () => {
+    try {
+      const r = await fetch(hook.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(hook.token ? { authorization: "Bearer " + hook.token } : {}) },
+        body: payload,
+        signal: AbortSignal.timeout(PLAYBACK_TIMEOUT_MS),
+      });
+      if (!r.ok && !c.playbackWarned) { c.playbackWarned = true; log(`playback signal refused: HTTP ${r.status}`); }
+    } catch (e) {
+      if (!c.playbackWarned) { c.playbackWarned = true; log(`playback signal failed: ${e && e.name === "TimeoutError" ? "timed out" : e.message}`); }
+    }
+  });
+}
+
 function postBeat(res, c, body) {
   const now = Date.now();
   if (c.frozenAt) pageBack(c, now);

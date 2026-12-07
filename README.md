@@ -106,6 +106,18 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
 | `TTC_IDLE_MINUTES` | `5` | Hang up after this many quiet minutes |
 | `TTC_MAX_MINUTES` | `60` | Hard limit on one call |
 | `TTC_NO_BROWSER` | unset | `1` = print the call URL instead of opening a browser |
+| `TTC_PLAYBACK_WEBHOOK_URL` | unset | An https address that gets a short post each time the voice starts and stops playing (for a meeting notetaker, see below) |
+| `TTC_PLAYBACK_WEBHOOK_TOKEN` | unset | Sent as `Authorization: Bearer <token>` with each of those posts |
+| `TTC_PLAYBACK_SPEAKER` | unset | Your name as the meeting shows it, sent with each post |
+
+### Talking to Kivi Talk during a video meeting
+
+If you talk to Kivi Talk with a Zoom or Meet call open, the voice goes out through your own meeting
+audio, and a notetaker on that call will write Claude's words under your name. The playback signal
+fixes that: set the three settings above (or put them in the plugin data folder's `config.json` as
+`"playbackWebhook": { "url": "...", "token": "...", "speaker": "..." }`), and each time the voice
+starts or stops the bridge posts `{"source":"kivi-talk","state":"start"|"end","call":"<call id>","at":<ms>,"speaker":"..."}`.
+Only the timing goes out, never a word of what was said. Off unless you set it.
 
 ## Privacy and safety
 
