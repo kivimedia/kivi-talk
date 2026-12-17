@@ -26,7 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.6.9";
+export const VERSION = "0.7.0";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
@@ -43,6 +43,7 @@ const PAGE_GONE_MS = num(ENV.TTC_PAGE_GONE_SECONDS, 20) * 1000;
    running after 2 minutes to a background task (the session stays free; the result arrives as a
    task notification). 20 minutes sits inside the first and makes good use of the second. */
 const NEXT_WAIT_DEFAULT = num(ENV.TTC_NEXT_WAIT_SECONDS, 1200);
+const CHECK_JOB_MS = num(ENV.TTC_CHECK_JOB_SECONDS, 180) * 1000;
 /* Each commentary append is capped at 500 tokens and a longer one is REJECTED, not trimmed.
    Hebrew runs about 3 characters a token, so 1,400 characters came within a few tokens of the
    wall; 900 leaves room for the page's framing line in any language. */
@@ -178,6 +179,7 @@ function newCall(focus) {
     createdAt: Date.now(), liveAt: 0, endedAt: 0, endReason: "",
     queue: [],                  // requests Claude has not picked up yet
     inFlight: new Map(),        // id -> request Claude picked up and has not answered
+    stopped: new Map(),         // id -> request the user cancelled that is closed now (see stoppedSay)
     asides: [],                 // { said, recent }: talk said while Claude worked, for its next tool result
     seq: 0,
     waiter: null,               // the blocked call_next, if any
@@ -185,7 +187,7 @@ function newCall(focus) {
     sse: new Set(),
     outbox: [],                 // page messages waiting for the page to (re)connect
     transcript: [],
-    lastAnswered: null,         // { r, at }: the request call_say closed most recently
+    lastAnswered: null,         // { r, at }: of the requests call_say closed lately, the one asked last
     pendingHanded: new Map(),   // normalised user line -> hand-overs that arrived before the line itself
     lineIds: new Set(),         // page line ids already recorded, so the hang-up tail and a late post are one line
     tailKeys: new Set(),        // the same for pages that send no ids: by text
@@ -252,11 +254,35 @@ function claudeStatus(c) {
      page hang up for quiet in the middle of the work. */
   const open = [...c.inFlight.values()];
   const working = open.filter((r) => !r.cancelled).at(-1) || open.at(-1);
-  const items = requestItems(c);
-  if (working) return { claude: "working", on: redactSecrets(working.text), queue: c.queue.length, items };
-  if (c.waiter) return { claude: "listening", queue: c.queue.length, items };
-  if (Date.now() - c.lastLoopAt < 15000) return { claude: "listening", queue: c.queue.length, items };
-  return { claude: "away", queue: c.queue.length, items };
+  // free: Claude is waiting in call_next right now, whatever else runs in the background.
+  const rest = { queue: c.queue.length, items: requestItems(c), free: Boolean(c.waiter) };
+  if (working) return { claude: "working", on: redactSecrets(working.text), ...rest };
+  if (c.waiter || Date.now() - c.lastLoopAt < 15000) return { claude: "listening", ...rest };
+  return { claude: "away", ...rest };
+}
+
+/* Several requests at once (0.7.0). The main session picks requests up and goes back to call_next;
+   slow ones run in background subagents that answer with call_say and call_confirm themselves. They
+   all share this one server, and MCP does not say which of them made a call, so two facts decide:
+   - a request still open when call_next is called again is in the background (r.bg). It holds
+     nothing up, and a call with its id comes from its subagent;
+   - only the main session calls call_next (hooks/guard.mjs refuses it to a subagent). */
+const handedOff = (c) => {
+  for (const r of c.inFlight.values()) if (!r.bg) { r.bg = true; r.heardAt = Date.now(); r.checks = 0; }
+};
+const aheadOf = (c) => c.queue.length + [...c.inFlight.values()].filter((r) => !r.bg).length;
+const quoted = (s, n) => `"${clip(s, n).replace(/"/g, "'")}"`;
+const idList = (rs) => rs.map((r) => r.id).join(", ");
+// With no id, the one open request is meant only when the main session is on it itself.
+const mustName = (open) => open.length > 1 || open.some((r) => r.bg);
+
+/* A subagent can die, or end without answering, and a main session blocked in call_next hears
+   nothing of it: the request would hang with no answer. So a background request that has made no
+   call_* call for a while (3 minutes, then 6, then 12) wakes call_next to check on it. */
+function silentJobs(c) {
+  const late = [...c.inFlight.values()].filter((r) => r.bg && Date.now() - r.heardAt > CHECK_JOB_MS * 2 ** r.checks);
+  for (const r of late) { r.checks++; r.heardAt = Date.now(); }
+  return late.map((r) => `CHECK ${r.id}: nothing has come in for a while on ${quoted(r.text, 200)}. See how its subagent is doing. If it finished or failed without answering, answer ${r.id} yourself with call_say now. If it is still working, leave it alone and do not start it again.`).join("\n");
 }
 
 /* The page's Requests list (each with a Stop button), oldest first. The text is a glance, not a
@@ -269,6 +295,7 @@ function requestItems(c) {
     state: !c.inFlight.has(r.id) ? "queued" : r.cancelled ? "stopping" : "working",
     text: clip(redactSecrets(r.text), 160),
     at: r.startedAt || r.at,
+    bg: Boolean(r.bg),
     files: r.files.length,
   }));
 }
@@ -343,7 +370,7 @@ function enqueue(c, text, recent, delegationId, source, lines) {
   for (const u of r.files) u.r = r;
   remember(c, "request", `${r.id}: ${r.text}${r.files.length ? ` (with ${r.files.length} file(s) the user shared)` : ""}`);
   if (r.files.length) pushAttachments(c);
-  const ahead = c.queue.length + c.inFlight.size;
+  const ahead = aheadOf(c);
   if (c.waiter) {
     const w = c.waiter; c.waiter = null;
     w.resolve(deliver(c, r));
@@ -368,6 +395,7 @@ function markHanded(c, said) {
 }
 
 function deliver(c, r) {
+  const others = [...c.inFlight.values()];
   c.inFlight.set(r.id, r);
   r.startedAt = c.lastLoopAt = Date.now();
   /* The page forwards this to OpenAI as quiet context, so a typed secret must not ride along, and
@@ -392,9 +420,13 @@ function deliver(c, r) {
       ? "\nThe voice kept this to itself instead of passing it to you. If it already answered (see the conversation above), check that answer and correct anything it got wrong; either way, do what the user asked. If the voice's answer was right and there is nothing to do or add (small talk), close it with call_say and quiet=true, so nothing is said twice."
       : "",
     "",
-    `Do this now, as if the user had typed it here. When you have the answer, call call_say with id "${r.id}": answer out loud in 1-3 plain sentences, and put code, commands, file paths, links, tables, lists and anything longer on screen with \`display\` (and screenshots or files with \`files\`).`,
-    "If it will take more than about 15 seconds, first call call_say with final=false and a one-line progress note.",
-    `Before anything destructive or outward-facing, call call_confirm with id "${r.id}" and the exact action, and do it only if it comes back APPROVED.`,
+    ...(others.length ? [
+      `Also open right now: ${others.map((o) => `${o.id} ${quoted(o.text, 160)}${o.cancelled ? " (being stopped)" : ""}`).join(", ")}. If this adds to, corrects or answers one of them, pass it on to the subagent that has it. If it needs that one's result or would change the same files, give it to that same subagent as its next job; never run the two side by side.`,
+      "",
+    ] : []),
+    `Treat this as if the user had typed it here. If it takes only a few seconds, do it now and call call_say with id "${r.id}": answer out loud in 1-3 plain sentences, and put code, commands, file paths, links, tables, lists and anything longer on screen with \`display\` (and screenshots or files with \`files\`).`,
+    `If it is slower, or needs an approval, do not keep the user waiting: start a background subagent for it (what its prompt must say is under "Several requests at once" in /talk), say one short line with call_say id "${r.id}" final=false, and go straight back to call_next. The subagent answers with id "${r.id}" itself.`,
+    `Before anything destructive or outward-facing, whoever does it calls call_confirm with id "${r.id}" and the exact action, and does it only if it comes back APPROVED.`,
     "Then call call_next again.",
   ].join("\n"));
 }
@@ -414,7 +446,9 @@ const norm = (s) => nodash(s).toLowerCase().replace(/\s+/g, " ").trim();
    request) must never start a new line that looks like one of the bridge's own. */
 const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 const clip = (s, n) => { s = oneLine(s); return s.length > n ? s.slice(0, n) + "..." : s; };
-const AFTER_END = "The call has ended: call call_next once to collect the end-of-call hand-off (the whole conversation), then follow it.";
+/* A subagent's call can come after the end too. The hand-off is for the main session alone: two
+   agents reading it would both do what was left over. */
+const AFTER_END = "The call has ended. If you are the main session, call call_next once to collect the end-of-call hand-off (the whole conversation), then follow it. If you are a subagent, do not: finish what needs no approval, and put your result, and anything that still needs the user's yes, in your final message.";
 
 /* Lines the user said that never reached Claude, in full: these are the work. The hooks' classify
    mode reads exactly this form (upper case) and nothing else. */
@@ -493,14 +527,15 @@ function endedResult(c) {
   const open = capLines([...c.inFlight.values(), ...c.queue].map((r) => `${r.id} "${clip(r.text, 600).replace(/"/g, "'")}"`
     + (r.declined ? ` (the user clicked Decline on "${clip(r.declined, 200).replace(/"/g, "'")}": do not redo that)` : "")
     + (r.unconfirmed ? ` (the call ended before the user approved "${clip(r.unconfirmed, 200).replace(/"/g, "'")}": ask in this chat first)` : "")
-    + (r.cancelled ? " (the user cancelled it on the call: do not do it)" : "")),
+    + (r.cancelled ? ` (the user cancelled it on the call: do not do it${r.bg ? ", and stop its subagent if it still runs" : ""})`
+      : r.bg ? " (you went on listening while it was open, so a subagent may still be on it: wait for its result, never start it a second time)" : "")),
     3000, "each is in the conversation as a hand-over");
   const head = [
     `CALL ENDED (${c.endReason}). ${mins.toFixed(1)} minutes live, about $${(mins * PRICE_PER_MIN).toFixed(2)} of OpenAI voice time.`,
     "",
     "The call is over; the work is not. Stop calling call_next, and now, in this session:",
     "1. Go through the conversation below and list everything the user asked for, decided or said they want, including what the voice answered on its own and every line marked NOT HANDED OVER.",
-    "2. Do each item that was not fully done and answered on the call, as if the user had typed it in this chat. The call page is gone, so call_say and call_confirm no longer work: before anything destructive or outward-facing (deleting, force-pushing, deploying, sending a message or email, spending money, changing credentials or permissions), ask in this chat and wait for the answer, because it came from transcribed speech. Never redo something the user declined on the call.",
+    "2. A request marked below as possibly still with a subagent is running, not left over: wait for its result and report it here. Do it yourself only if that subagent is gone or failed. Do each other item that was not fully done and answered on the call, as if the user had typed it in this chat. The call page is gone, so call_say and call_confirm no longer work: before anything destructive or outward-facing (deleting, force-pushing, deploying, sending a message or email, spending money, changing credentials or permissions), ask in this chat and wait for the answer, because it came from transcribed speech. Never redo something the user declined on the call.",
     "3. If the voice told the user something wrong, correct it.",
     "4. Then write the user a short report: what was done on the call, what you did after it, and anything still open.",
     call && call !== c && isOpen(call)
@@ -631,7 +666,8 @@ export function voiceInstructions(focus) {
   const project = path.basename(process.cwd());
   return [
     `You are the voice of Claude, an AI agent working on the user's computer${project ? ` in the folder "${project}"` : ""}. The user is talking to you out loud.`,
-    "You cannot see the screen, read files, run anything or look anything up yourself. Claude can: it has its own tools on this computer and works on one request at a time. You are its voice.",
+    "You cannot see the screen, read files, run anything or look anything up yourself. Claude can: it has its own tools on this computer and can work on several requests at the same time. You are its voice.",
+    "The user can go on talking while Claude works: hand over each new request as it comes, and never tell them to wait for an earlier one. Answers come when each is done, in any order. When Claude's answer names its request, first say which request it is for, in a few words.",
     "",
     "How to handle what the user says. First decide: is it a task for Claude, or just talk?",
     "- A TASK goes to Claude (delegate): anything that asks Claude to do, check, find, change, make, fix, explain or decide something; every question about the work, the files, a result, what you or Claude can do, or what is kept after the call; a new idea, decision or correction for the work. Say a very short acknowledgement first, such as \"On it.\" or \"Let me check.\", then stop talking and wait.",
@@ -640,7 +676,7 @@ export function voiceInstructions(focus) {
     "- Never answer a question about the work yourself and never explain how this call works. You do not know; Claude does. If you ever have to say it: everything said on this call is kept and handed to Claude, which works on it during the call and, when the call ends, reads the whole conversation and finishes anything left over.",
     "- When Claude's answer arrives, say it in your own words, briefly. Keep numbers, names, file names and commands exactly as given. Never invent a result and never guess what Claude found.",
     "- A progress note from Claude: pass it on in a few words. The work is still running.",
-    "- While you wait, stay quiet unless the user speaks. If they ask, say Claude is still working.",
+    "- While Claude works, stay quiet unless the user speaks. If they ask, say what Claude is still working on.",
     "- If Claude asks the user something or asks them to confirm an action, ask it clearly, then hand their reply to Claude.",
     "- Never read out a password, API key, token or other secret, even if an answer contains one.",
     "- Claude can put things on the user's screen, on the call page: code, links, tables, pictures, files. When it says it did, tell the user to look at the call page, and never try to read that content out: you do not have it.",
@@ -1205,16 +1241,17 @@ function postDelegate(res, c, body) {
      second time. */
   if (!textSaid) {
     // The newest, never one the user cancelled: a stopped request takes nothing new.
-    const pending = [...c.queue, ...c.inFlight.values()].filter((r) => !r.cancelled).sort((a, b) => a.at - b.at).at(-1);
+    const pending = [...c.queue, ...c.inFlight.values()].filter((r) => !r.cancelled).sort((a, b) => a.n - b.n).at(-1);
+    /* The page hands over what the voice kept to itself; if the voice delegates it after all,
+       Claude may have answered already. That is the same request, not a new one to say again, and
+       not one asked before it that is still running. */
+    const done = c.lastAnswered;
+    if (done && id && Date.now() - done.at < 20000 && (!pending || pending.n < done.r.n)) {
+      return sendJson(res, 200, { id: done.r.id, attached: true, answered: true });
+    }
     if (pending && id && Date.now() - pending.at < 20000) {
       pending.delegationIds.push(id);
       return sendJson(res, 200, { id: pending.id, attached: true, ...ackFor(c, pending) });
-    }
-    /* The page hands over what the voice kept to itself; if the voice delegates it after all,
-       Claude may have answered already. That is the same request, not a new one to say again. */
-    const done = c.lastAnswered;
-    if (done && id && Date.now() - done.at < 20000 && (!pending || pending.at < done.r.at)) {
-      return sendJson(res, 200, { id: done.r.id, attached: true, answered: true });
     }
     return sendJson(res, 400, { error: "I did not catch a request there. Could you say it again?" });
   }
@@ -1236,7 +1273,7 @@ function postDelegate(res, c, body) {
 
 function ackFor(c, r) {
   const idx = c.queue.indexOf(r);
-  return { ahead: idx < 0 ? 0 : idx + c.inFlight.size, claudeWaiting: Boolean(c.waiter), claude: claudeStatus(c).claude };
+  return { ahead: idx < 0 ? 0 : idx + aheadOf(c) - c.queue.length, claudeWaiting: Boolean(c.waiter), claude: claudeStatus(c).claude };
 }
 
 function postTyped(res, c, body) {
@@ -1738,7 +1775,7 @@ export const TOOLS = [
   },
   {
     name: "call_next",
-    description: "Wait for the next thing the user asks for out loud on the voice call, and return it. Blocks until they speak, the call ends, or wait_seconds passes. Call it again after every call_say.",
+    description: "Wait for the next thing the user asks for out loud on the voice call, and return it. Blocks until they speak, the call ends, or wait_seconds passes. Call it again as soon as you can: slow work belongs in a background subagent, not in front of this. For the main session only, never a subagent.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1755,7 +1792,7 @@ export const TOOLS = [
         text: { type: "string", description: "What to tell the user out loud, 1-3 short spoken sentences. If you also show something, say so (for example \"The diff is on your screen.\")." },
         display: { type: "string", description: "Optional markdown for the call page's On screen card: code, commands, file paths, links, tables, lists, anything longer than a sentence. Shown exactly as written (so leave secrets out), stays on this computer, never spoken. Up to 100,000 characters." },
         files: { type: "array", items: { type: "string" }, maxItems: SAY_FILES_MAX, description: "Optional absolute paths of local files to show on the call page (on Windows with a drive letter; network paths are refused): screenshots and images appear as pictures, PDFs and text or code files open in a new tab, and anything else downloads (Office files, archives, audio, video). Up to 10, each a regular file of at most 25 MiB." },
-        id: { type: "string", description: "The request id from call_next (for example r3). Defaults to the latest request." },
+        id: { type: "string", description: "The request id from call_next (for example r3). Always pass it: with more than one request open, a call without it is refused. \"none\" = this belongs to no request." },
         final: { type: "boolean", description: "true = this answers the request (default). false = progress note, still working." },
         quiet: { type: "boolean", description: "true = close the request WITHOUT speaking: only for something the voice kept to itself and already answered well (small talk), so the user does not hear it twice." },
       },
@@ -1770,7 +1807,7 @@ export const TOOLS = [
       properties: {
         action: { type: "string", description: "The exact action, as specific as a command line: what, where, which files or recipients." },
         why: { type: "string", description: "One short spoken sentence saying what you want to do, for the voice to tell the user." },
-        id: { type: "string", description: "The request this action is for (for example r3). Pass it: a request the user cancelled is declined at once, and another one's cancel never declines this one. Defaults to the newest request still wanted." },
+        id: { type: "string", description: "The request this action is for (for example r3). Always pass it: a request the user cancelled is declined at once, and another one's cancel never holds this one up. With more than one request open, a call without it is refused." },
       },
       required: ["action", "why"],
     },
@@ -1800,15 +1837,22 @@ export const TOOLS = [
 ];
 
 /* Every call_* result but call_start's and call_status's carries a STOP notice for work the user
-   cancelled that Claude has not heard about yet, so it hears at its very next call tool. Told
-   once. Not once the call has ended: the hand-off says it, and its first line must stay first. */
+   cancelled that the caller has not heard about yet, so it hears at its very next call tool. Told
+   once to the main session and once to the subagent that has the request, and each only its own: a
+   subagent hears nothing of other requests, or the main session would never get it. Not once the
+   call has ended: the hand-off says it, and its first line must stay first. */
 async function toolCall(name, args, ctx) {
+  const id = (name === "call_say" || name === "call_confirm") && args && args.id ? String(args.id) : "";
+  const r = id && call ? call.inFlight.get(id) : null;
+  if (r) { r.heardAt = Date.now(); r.checks = 0; }
   const result = await runTool(name, args, ctx);
+  if (r) r.heardAt = Date.now();   // call_confirm waits for a click
   if (result && result.ended) { delete result.ended; return result; }   // an older call's hand-off: its first line stays first
   if (!result || name === "call_start" || name === "call_status" || !call || !isOpen(call)) return result;
   const said = result.content[0].text;
   if (said.startsWith("Superseded:")) return result;   // Claude ignores this one, so it cannot carry news
-  const news = [untoldStops(call), untoldAsides(call)].filter(Boolean).join("\n\n");
+  const news = id && !(r && !r.bg) ? (r && call.inFlight.has(id) ? stopForSubagent(r) : "")
+    : [untoldStops(call), untoldAsides(call)].filter(Boolean).join("\n\n");
   return news ? { ...result, content: [{ type: "text", text: news + "\n\n" + said }] } : result;
 }
 
@@ -1827,7 +1871,7 @@ function untoldAsides(c) {
   return [
     "Said on the call while you worked (talk the voice kept, not a new request; the voice may already have answered it):",
     ...lines,
-    "Nothing to do unless it asks you for something or the voice got it wrong. If it does, treat it as a request the user just made: do it after the current one and answer it with call_say.",
+    "Nothing to do unless it asks you for something or the voice got it wrong. If it does, treat it as a request the user just made and answer it with call_say.",
   ].join("\n");
 }
 
@@ -1836,10 +1880,20 @@ function untoldStops(c) {
   for (const r of c.inFlight.values()) {
     if (!r.cancelled || r.told) continue;
     r.told = true;
-    lines.push(`STOP ${r.id}: the user cancelled "${clip(r.text, 200).replace(/"/g, "'")}" on the call. Stop working on it now. Do not undo what is already done unless they ask. Close it with call_say id "${r.id}": one short line saying it is stopped and what, if anything, was already changed.`);
+    lines.push(`STOP ${r.id}: the user cancelled ${quoted(r.text, 200)} on the call. ${r.bg ? `Stop the subagent working on ${r.id}, and only that one, now.` : "Stop working on it now."} Do not undo what is already done unless they ask. Close it with call_say id "${r.id}": one short line saying it is stopped and what, if anything, was already changed.`);
   }
   return lines.join("\n");
 }
+
+function stopForSubagent(r) {
+  if (!r.cancelled || r.toldSubagent) return "";
+  r.toldSubagent = true;
+  return `STOP ${r.id}: the user cancelled ${quoted(r.text, 200)} on the call. Stop working on it now. Do not undo what is already done. Close it with call_say id "${r.id}": one short line saying it is stopped and what, if anything, was already changed.`;
+}
+
+/* A stopped request that is closed takes nothing more: the main session may have closed it while its
+   subagent was still in the middle of a step, and the user must not hear about it again. */
+const stoppedSay = (r) => `STOP ${r.id}: the user cancelled ${quoted(r.text, 200)} on the call, and it is already closed, so nothing was spoken. Stop working on it now and do not undo anything. (To tell the user something more about it, the main session passes id "none".)`;
 
 /* Two calls on 29-Sep-2026: the browser had already opened the page, spending the one-time link,
    and Claude showed the user a link anyway, once cut down to the bare port and once whole as a
@@ -1871,7 +1925,14 @@ export function callStartText({ url, opened, reopen = false, state = "", key = {
 
 function startCall(focus) {
   pruneUploads();
+  const before = call;
   const c = call = newCall(focus);
+  /* Request ids go on counting and stops are kept: a subagent left from the last call still has its
+     old id, which must never answer, or get an approval for, a request of this one. */
+  if (before) {
+    c.seq = before.seq;
+    c.stopped = new Map([...before.stopped, ...[...before.inFlight].filter(([, r]) => r.cancelled)]);
+  }
   pastIds.push(c.id);
   if (pastIds.length > 20) pastIds.shift();
   remember(c, "system", `call started${c.focus ? " (focus: " + c.focus + ")" : ""}`);
@@ -1889,7 +1950,6 @@ async function runTool(name, args, ctx) {
   const owed = name !== "call_start" && name !== "call_status" ? owedHandoff() : null;
   if (owed) {
     if (name === "call_next") return { ...endedResult(owed), ended: true };
-    if (name === "call_say") return { ...text("The call has already ended, so nothing was spoken. " + endedResult(owed).content[0].text), ended: true };
     return { ...text("The call this belonged to has ended, so nothing was done on it. " + AFTER_END), ended: true };
   }
   if (name === "call_start") {
@@ -1924,16 +1984,18 @@ async function runTool(name, args, ctx) {
     const action = String(args.action || "").trim().slice(0, 1200);
     const why = speakable(args.why || "").slice(0, 300);
     if (!action) return fail("action is required: the exact thing you want to do.");
-    /* The request this approval belongs to, so the end-of-call hand-off can say how it went: the one
-       Claude names, else the newest one the user still wants. */
+    /* The request this approval belongs to, so the end-of-call hand-off can say how it went. Never a
+       guess between several: the card would carry the wrong one, and a stop would miss it. */
     const open = [...c.inFlight.values()];
-    const r = args.id ? (c.inFlight.get(String(args.id)) || null) : (open.filter((q) => !q.cancelled).at(-1) || open.at(-1) || null);
+    if (!args.id && mustName(open)) return text(`DECLINED: no card was shown. Open requests: ${idList(open)}. Call call_confirm again with the id of the request this action is for.`);
+    const r = args.id ? (c.inFlight.get(String(args.id)) || c.stopped.get(String(args.id)) || null) : (open[0] || null);
     // Work the user already stopped on the page has nothing left to approve: no card.
     if (r && r.cancelled) return text(`DECLINED: the user cancelled ${r.id} on the call. Do not do it.`);
-    /* A stop Claude has not heard yet may be for the very work this step belongs to, and a card
-       would hold that news back for as long as the card waits. So no card: toolCall puts the STOP
-       in front of this, and Claude asks again if the action is for work still wanted. */
-    if (open.some((q) => q.cancelled && !q.told)) {
+    /* A stop the main session has not heard yet may be for the very work this step belongs to, and
+       a card would hold that news back for as long as the card waits. So no card: toolCall puts the
+       STOP in front of this, and Claude asks again if the action is for work still wanted. A
+       subagent names its own request, and another one's stop is none of its business. */
+    if (!(r && r.bg) && open.some((q) => q.cancelled && !q.told)) {
       return text("DECLINED: no card was shown, because the user cancelled a request you have not heard about yet (above). Do not do this if it is part of that work. If it is for a request that is still open, call call_confirm again with that request's id.");
     }
     if (!c.sse.size) return text("DECLINED: the call page is not connected, so the user cannot see the action. Do not do it; ask again once the page is back.");
@@ -1951,7 +2013,7 @@ async function runTool(name, args, ctx) {
       /* The card shows the action EXACTLY, unredacted: it is drawn on this computer only (never
          sent to OpenAI; only `why` is spoken), and an approval of a line with parts blanked
          out is an approval of something the user could not read. */
-      push({ type: "confirm", id, action, why, seconds: CONFIRM_WAIT_S });
+      push({ type: "confirm", id, action, why, seconds: CONFIRM_WAIT_S, request: r && c.inFlight.size > 1 ? r.id : undefined });
     });
   }
 
@@ -1961,17 +2023,18 @@ async function runTool(name, args, ctx) {
     c.lastLoopAt = Date.now();
     // Ended first: a request still queued when the user hung up is reported, not run.
     if (!isOpen(c)) return endedResult(c);
+    handedOff(c);
     if (c.queue.length) return deliver(c, c.queue.shift());
-    /* A stop that came while nothing was waiting is news now, not after a wait of up to 20 minutes:
-       toolCall puts the STOP in front, exactly as for a call_next that was already waiting. */
-    if ([...c.inFlight.values()].some((q) => q.cancelled && !q.told)) return text("Then call call_next again.");
+    /* A stop or an aside that came while nothing was waiting is news now, not after a wait of up to
+       20 minutes: toolCall puts it in front, exactly as for a call_next that was already waiting. */
+    if (c.asides.length || [...c.inFlight.values()].some((q) => q.cancelled && !q.told)) return text("Then call call_next again.");
     // Under the plugin's 30-minute per-call timeout (.mcp.json), which progress does not extend.
     const wait = Math.min(Math.max(Number(args.wait_seconds) || NEXT_WAIT_DEFAULT, 5), 1500);
     if (c.waiter) { const old = c.waiter; c.waiter = null; old.resolve(text("Superseded: a newer call_next is waiting now. Ignore this result.")); }
     return await new Promise((resolve) => {
       let beat = null;
       const w = {
-        resolve: (v) => { clearTimeout(timer); clearInterval(beat); c.lastLoopAt = Date.now(); resolve(v); },
+        resolve: (v) => { clearTimeout(timer); clearInterval(beat); clearInterval(watch); c.lastLoopAt = Date.now(); resolve(v); },
         rpcId: ctx.rpcId,
       };
       const timer = setTimeout(() => {
@@ -1979,6 +2042,13 @@ async function runTool(name, args, ctx) {
         w.resolve(text(`Nothing new yet (waited ${wait}s). The call is still ${c.state}: call call_next again.`));
         pushStatus();
       }, wait * 1000);
+      const watch = setInterval(() => {
+        const late = silentJobs(c);
+        if (!late) return;
+        if (c.waiter === w) c.waiter = null;
+        w.resolve(text(late + "\nThen call call_next again."));
+        pushStatus();
+      }, 1000);
       /* Progress keeps a long wait from looking hung, and lets hosts that reset their tool
          timeout on progress wait as long as the user takes. */
       if (ctx.progressToken !== undefined) {
@@ -1996,9 +2066,21 @@ async function runTool(name, args, ctx) {
     if (!call) return fail("No call is open.");
     const c = call;
     c.lastLoopAt = Date.now();
-    if (!isOpen(c)) return text("The call has already ended, so nothing was spoken. " + endedResult(c).content[0].text);
-    const said = fitSpoken(speakable(args.text));
-    if (!said) return fail("Nothing to say: text was empty after removing markdown.");
+    if (!isOpen(c)) return text("The call has already ended, so nothing was spoken. " + AFTER_END);
+    const open = [...c.inFlight.values()];
+    if (!args.id && mustName(open)) return fail(`Open requests: ${idList(open)}. Pass the id of the one this is for, or "none" if it is for none of them. Nothing was spoken.`);
+    const gone = c.stopped.get(String(args.id || ""));
+    if (gone && gone.closedAsStopped) return text(stoppedSay(gone));
+    /* An explicit id that is no longer in flight (already answered, or never existed) must not
+       fall through to closing some OTHER request: it goes out as a plain note. */
+    const r = args.id ? (c.inFlight.get(String(args.id)) || null) : (open[0] || null);
+    /* Answers come in any order, so one says which request it is for whenever the user could take
+       it for another's: something else is open, or something newer was asked since. */
+    const about = r && (open.length > 1 || c.queue.length || r.n < c.seq) ? clip(redactSecrets(r.text), 80) : undefined;
+    const spoken = speakable(args.text);
+    if (!spoken) return fail("Nothing to say: text was empty after removing markdown.");
+    // The page names the request in the same append as the answer, so it takes its share of the limit.
+    const said = about ? fitSpoken(spoken, SAY_TOKENS - estimateTokens(about)) : fitSpoken(spoken);
     const checked = checkFiles(args.files);
     if (checked.error) return fail(checked.error);
     /* What is on screen goes out exactly as written, like the approval card: it is drawn on this
@@ -2011,25 +2093,30 @@ async function runTool(name, args, ctx) {
       return { token, name: f.name, type: f.type, size: f.size, image: f.image, download: f.download };
     });
     const final = args.final !== false;
-    /* An explicit id that is no longer in flight (already answered, or never existed) must not
-       fall through to closing some OTHER request: it goes out as a plain note. */
-    const r = args.id ? (c.inFlight.get(String(args.id)) || null) : ([...c.inFlight.values()].at(-1) || null);
     // Quiet closes a request the voice already handled well: the voice is told, not asked to speak.
     const quiet = final && args.quiet === true;
-    const delivered = push({ type: "say", id: r ? r.id : null, text: said, final, quiet, delegationIds: r ? r.delegationIds : [], display, files });
+    const delivered = push({ type: "say", id: r ? r.id : null, text: said, final, quiet, delegationIds: r ? r.delegationIds : [], about, display, files });
     remember(c, "claude", (quiet ? "(closed quietly) " : final ? "" : "(progress) ") + said);
     /* Closing a request the user cancelled a moment ago: it leaves the in-flight list here, where
        toolCall looks for untold stops, so the notice goes out with this result instead. */
-    const lateStop = final && r && r.cancelled && !r.told
-      ? `STOP ${r.id}: the user cancelled "${clip(r.text, 200).replace(/"/g, "'")}" on the call before this answer went out. Your answer was still sent. Do not undo anything unless they ask. If it did not already say what, if anything, was changed, say that in one short call_say line.\n\n`
+    const knew = Boolean(r && (r.told || r.toldSubagent));
+    const lateStop = final && r && r.cancelled && !knew
+      ? `STOP ${r.id}: the user cancelled ${quoted(r.text, 200)} on the call before this answer went out. Your answer was still sent. Do not undo anything unless they ask. If it did not already say what, if anything, was changed, say that in one short call_say line.\n\n`
       : "";
-    if (lateStop) r.told = true;
-    if (final && r) { c.inFlight.delete(r.id); c.lastAnswered = { r, at: Date.now() }; }
+    if (final && r) {
+      c.inFlight.delete(r.id);
+      if (r.cancelled) { r.closedAsStopped = knew; c.stopped.set(r.id, r); }
+      const last = c.lastAnswered;
+      if (!last || r.n > last.r.n || Date.now() - last.at > 20000) c.lastAnswered = { r, at: Date.now() };
+    }
     pushStatus();
     const shown = display || files.length ? ` and shown on screen${files.length ? ` with ${files.length} file(s)` : ""}` : "";
+    /* Only the main session goes on to call_next. A request in the background is its subagent's, and
+       one that called call_next would take the main session's place on the call. */
+    const then = args.id && !(r && !r.bg) ? (final ? "" : " Carry on.") : " Now call call_next.";
     return text(lateStop + (delivered
-      ? `Sent to the call${r ? ` as the ${final ? "answer to" : "progress on"} ${r.id}` : ""}${shown}. Now call call_next.`
-      : `The call page is reconnecting; this will be spoken${shown ? " and shown" : ""} when it is back. Now call call_next.`));
+      ? `Sent to the call${r ? ` as the ${final ? "answer to" : "progress on"} ${r.id}` : ""}${shown}.${then}`
+      : `The call page is reconnecting; this will be spoken${shown ? " and shown" : ""} when it is back.${then}`));
   }
 
   if (name === "call_instruct") {

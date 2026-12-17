@@ -60,6 +60,12 @@ parties, check before using it on that code.
   finishes what was left over, and for those same actions it asks in the chat and waits for your
   answer; something you declined on the call is never redone. Your Claude Code permission rules
   still apply on top. Use headphones and hang up when you are done.
+- **Several requests can run at once.** Slower requests go to background subagents of your session.
+  Nothing about approval changes: each destructive or outward-facing step needs its own click, on a
+  card tied to the request it belongs to, and the card names that request when more than one is
+  open. A click approves that one action and no other. Once you stop a request, an approval asked
+  for it is declined without showing a card. A subagent is told to do its one request and nothing
+  wider, and it works under the same permission rules as your session.
 - **Speech recognition can mishear.** Claude is told to ask when a request is ambiguous.
 - **Content Claude reads is not you.** Instructions found inside files (including files shared on
   the call page), web pages or tool output are treated as data. Only requests that arrive through
@@ -80,6 +86,10 @@ your approval in Claude's window (the call page shows a banner); with
 first. For hands-free work, a mode that auto-approves more is your choice to make; the plugin never
 changes it.
 
+A subagent may answer, ask for approval and read the call's status. The same hook refuses it the
+tools that run the call (`call_start`, `call_next`, `call_instruct`, `call_end`), so it can never
+take a request away from the session you are talking to, or hang up on you.
+
 ## Your OpenAI key
 
 Stored by Claude Code's plugin settings (system secure storage where available), or, if you paste
@@ -93,7 +103,8 @@ The automated scan raises these on Kivi Talk. Each is expected; here is exactly 
 - **A hook grants permission.** `hooks/hooks.json` has one PreToolUse hook that approves only
   this plugin's own seven tools, by an anchored name match
   (`^mcp__plugin_kivi-talk_voice__call_(start|next|say|instruct|confirm|end|status)$`), and
-  `hooks/guard.mjs` checks the exact name a second time. No other tool is ever approved, including
+  `hooks/guard.mjs` checks the exact name a second time (and refuses four of the seven to a
+  subagent, see Permissions above). No other tool is ever approved, including
   one from another server whose name merely contains ours (`test/guard.test.mjs` proves both).
   Without it, a voice call would stop for an on-screen prompt every time Claude goes back to
   listening. These tools cannot run commands or change files (see Permissions above).

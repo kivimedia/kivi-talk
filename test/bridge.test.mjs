@@ -306,7 +306,10 @@ test("every call tool used after the call ended points Claude to the hand-off", 
     assert.match(await b.tool("call_confirm", { action: "rm x", why: "clean" }), /^DECLINED: the call has ended[\s\S]*call call_next once to collect the end-of-call hand-off/);
     assert.match(await b.tool("call_instruct", { text: "listening mode" }), /call call_next once to collect/);
     assert.match(await b.tool("call_end", {}), /call call_next once to collect/);
-    assert.match(await b.tool("call_say", { text: "hi" }), /^The call has already ended, so nothing was spoken\. CALL ENDED \(bye\)/);
+    // Not the hand-off itself (0.7.0): the caller may be a subagent, and two agents would finish the same work.
+    const said = await b.tool("call_say", { text: "hi" });
+    assert.match(said, /^The call has already ended, so nothing was spoken\. [\s\S]*call call_next once to collect/);
+    assert.doesNotMatch(said, /CALL ENDED/);
   } finally { b.stop(); }
 });
 
@@ -1411,7 +1414,7 @@ test("call_confirm for a cancelled request is declined at once and shows no card
     assert.ok(!events.frames.some((f) => f.type === "confirm"), "no approval card for cancelled work");
     await page.post("typed", { text: "deploy it" });
     await b.tool("call_next", { wait_seconds: 5 });            // r2
-    const asked = b.tool("call_confirm", { action: "vercel deploy --prod", why: "Deploy." });
+    const asked = b.tool("call_confirm", { id: "r2", action: "vercel deploy --prod", why: "Deploy." });
     const card = await events.waitFor((f) => f.type === "confirm");
     await page.post("cancel", { id: "r2" });
     assert.match(await asked, /DECLINED: the user cancelled r2 on the call\. Do not do it\./);
@@ -1521,12 +1524,14 @@ test("call_confirm takes the request id: cancelled work gets no card, and the ST
     await b.tool("call_next", { wait_seconds: 5 });            // r2, while r1 is still in flight
     await page.post("cancel", { id: "r1" });
     const t0 = Date.now();
-    const a = await b.tool("call_confirm", { action: "rm -rf ~/backups/old", why: "Clean up." });
+    const a = await b.tool("call_confirm", { id: "r1", action: "rm -rf ~/backups/old", why: "Clean up." });
     assert.ok(Date.now() - t0 < 3000, "answered at once, not after the card's wait");
     assert.match(a, /^STOP r1: the user cancelled "delete the old backups folder"/);
     assert.match(a, /\n\nDECLINED: /);
+    // With no id and two requests open, it could be for either: no card (0.7.0).
+    assert.match(await b.tool("call_confirm", { action: "rm -rf ~/backups/old", why: "Clean up." }), /DECLINED: no card was shown\. Open requests: r1, r2\./);
     await sleep(100);
-    assert.ok(!events.frames.some((f) => f.type === "confirm"), "no approval card while a stop is untold");
+    assert.ok(!events.frames.some((f) => f.type === "confirm"), "no approval card for stopped or unnamed work");
     // Told now. r2 is still wanted, and its approval is asked with its own id.
     const asked = b.tool("call_confirm", { id: "r2", action: "curl wttr.in", why: "Check the weather." });
     const card = await events.waitFor((f) => f.type === "confirm");
@@ -1546,18 +1551,26 @@ test("call_confirm for live work is not declined because a different request was
     await page.post("typed", { text: "deploy the site" });
     await b.tool("call_next", { wait_seconds: 5 });            // r1
     await page.post("typed", { text: "also check the logs" });
-    await b.tool("call_next", { wait_seconds: 5 });            // r2
-    await page.post("cancel", { id: "r2" });
-    const first = await b.tool("call_confirm", { id: "r1", action: "vercel deploy --prod", why: "Deploy." });
-    assert.match(first, /^STOP r2: /, "the stop is told first, with no card in its way");
-    assert.doesNotMatch(first, /cancelled r1/);
-    for (const args of [{ id: "r1" }, {}]) {   // by id, and without one (the newest request still wanted)
+    await b.tool("call_next", { wait_seconds: 5 });            // r2: r1 is in the background now
+    const approve = async (id) => {
       const seen = events.frames.length;
-      const asked = b.tool("call_confirm", { ...args, action: "vercel deploy --prod", why: "Deploy." });
+      const asked = b.tool("call_confirm", { id, action: "vercel deploy --prod", why: "Deploy." });
       const card = await events.waitFor((f) => f.type === "confirm" && events.frames.indexOf(f) >= seen);
       await page.post("confirm", { id: card.id, approved: true });
-      assert.match(await asked, /^APPROVED: the user clicked Approve on the call page for exactly this: vercel deploy --prod$/, JSON.stringify(args));
-    }
+      assert.match(await asked, /^APPROVED: the user clicked Approve on the call page for exactly this: vercel deploy --prod$/, id);
+    };
+    await page.post("cancel", { id: "r1" });
+    // r2 is the main session's own work, and only it can act on r1's stop: told first, with no card in its way.
+    const first = await b.tool("call_confirm", { id: "r2", action: "vercel deploy --prod", why: "Deploy." });
+    assert.match(first, /^STOP r1: /);
+    assert.match(first, /DECLINED: no card was shown/);
+    assert.doesNotMatch(first, /cancelled r2/);
+    await approve("r2");
+    // A subagent's own request is not held up by a stop that is not its business (0.7.0).
+    await page.post("typed", { text: "write the notes" });
+    await b.tool("call_next", { wait_seconds: 5 });            // r3: r2 is in the background now
+    await page.post("cancel", { id: "r3" });
+    await approve("r2");
   } finally { await events.close(); b.stop(); }
 });
 

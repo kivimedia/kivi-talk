@@ -44,7 +44,11 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
 - Talk normally. Ask it to read, run, fix, explain, look things up: anything you would type.
   Everything you say goes to Claude, not just what the voice decides to pass on: if the voice
   answers something itself, the call page hands it to Claude anyway.
-- For longer work you hear short progress notes. You can keep talking; new requests queue.
+- Keep talking while it works. Quick requests Claude answers itself. A slower one goes to a
+  background helper (a Claude Code subagent), so Claude is back listening right away and your next
+  request does not wait. You can have several going at once: each shows as "working" on the page,
+  with its own Stop button, and each answer says which request it belongs to. Requests that depend
+  on each other (the same files, or one needs the other's result) still run one after the other.
 - Claude shows you things, not just says them. Code, commands, file paths, links, tables, exact
   error text, screenshots and files appear on the call page's **On screen** card, with a Copy
   button for text. Pictures show on the card; PDFs and text files open in a new tab; anything
@@ -57,12 +61,14 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
   so in Claude Code's default permission mode Claude's first look at one asks for your approval in
   its window (you hear a heads-up and the call page shows a banner).
 - Stop a request: press **Stop** next to it in the list of open requests, or just say "stop" or
-  "cancel" (Hebrew works too: "עצור", "בטל"). A request still waiting in the queue is dropped. One
-  Claude is already working on stops at Claude's next check-in (its next progress note), and
-  Claude tells you what, if anything, was already changed. Nothing is undone unless you ask.
+  "cancel" (Hebrew works too: "עצור", "בטל"). With several open, the button is the sure way to
+  pick one: it stops that request and no other. A request still waiting in the queue is dropped.
+  One that is being worked on is stopped as soon as Claude hears of it, and Claude tells you what,
+  if anything, was already changed. Nothing is undone unless you ask.
 - When one of Claude's own tools needs your permission, you hear a heads-up and the call page
   shows a banner. The approval itself is in Claude's window: the call cannot give it for you.
-- Say **"bye"**, **"hang up"**, or press **End call**. Claude gets the whole conversation,
+- Say **"bye"**, **"hang up"**, or press **End call**. Claude gets the whole conversation, with
+  a list of what is still open, waits for the helpers that are still running and
   finishes anything left over in the session (asking you in the chat first before anything
   destructive or outward-facing), and reports what was done.
 - You can also type a request on the call page, or type in Claude's window as usual.
@@ -73,6 +79,7 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
   of writing, so about $3 an hour). The call page shows the running estimate. Calls hang up by
   themselves after 5 quiet minutes and after 60 minutes in total.
 - **Claude**: the work is done by your normal Claude Code session and counts like typed prompts.
+  Background helpers count too, and several at once use your plan faster than one at a time.
 
 ## How it works
 
@@ -93,6 +100,12 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
   which opens the session with OpenAI and hands back only the answer.
 - Claude only learns what you said through the `call_next` tool, as a request it handles like a
   typed prompt. Files you attach ride along with that request as local paths Claude can open.
+- The main session stays in `call_next`. Subagents share the session's MCP server, so a helper
+  speaks its own result with `call_say` and the id of its request, even while the main session is
+  blocked listening. A helper cannot run the call: the plugin's hook refuses it `call_next`,
+  `call_start`, `call_end` and `call_instruct`.
+- If a helper goes silent for a few minutes (it died, or ended without answering), `call_next`
+  returns and tells the main session to check on it, so a request cannot hang without an answer.
 - What Claude puts on screen, and files in both directions, travel only between the local bridge
   and the call page. The voice is told only that something is on screen or that you attached
   files, never what.
@@ -155,6 +168,11 @@ claude --plugin-dir .                 # try it without installing
 The end-to-end test plays a spoken question into a headless Chrome fake microphone, runs a real
 `claude -p` session with the plugin, and checks that the answer is spoken back. It uses a minute
 or two of gpt-live-1.1.
+
+Two more need no OpenAI key. `node test/e2e/page_sim.mjs` drives the real call page in headless
+Chrome against a simulated voice. `node test/e2e/parallel.mjs` runs a real `claude -p` session on
+typed requests and checks several requests at once: a quick answer during a slow job, stopping one
+of two, an approval click, and a job still running at hang-up. It uses your Claude plan.
 
 ## Licence
 

@@ -299,9 +299,10 @@ button.small { padding: 6px 10px; font-size: 14px; }
   var closeTimer = null, connectTimer = null, closingReason = "";
   var heardBuf = "", saidBuf = "", sinceHandover = [], recent = [];
   var listening = false, delegating = 0, claudeAsked = false, overhearTimer = null, lastSaidAt = 0;
-  var awaitingSince = 0;   // a hand-over Claude has not responded to yet (see overhear)
-  var claude = { claude: CFG.claude || "away", queue: CFG.queue || 0, on: CFG.on || "" };
-  var workingSince = 0;
+  var awaitingSince = 0, awaitingId = "";   // a hand-over Claude has not responded to yet (see overhear)
+  var latestId = "";         // the request Claude picked up last
+  var held = [];             // answers from the background that wait for the end of dictation (see onSay)
+  var claude = { claude: CFG.claude || "away", queue: CFG.queue || 0, on: CFG.on || "", free: Boolean(CFG.free) };
   var sseDownSince = 0, seq = 0;
   var endSeen = false;       // the bridge said the call is over (frames after that are the wind-down)
   var frameN = 0, endFrameN = -1;   // frames from the bridge, counted (see onAttachments)
@@ -408,7 +409,12 @@ button.small { padding: 6px 10px; font-size: 14px; }
   function renderClaude() {
     var line;
     if (phase === "ended") line = "";
-    else if (claude.claude === "working") line = "Claude is working on: “" + (claude.on || "your request") + "”" + (workingSince ? " (" + mmss(Date.now() - workingSince) + ")" : "");
+    else if (claude.claude === "working") {
+      var w = newestItem("working"), n = items.filter(function (it) { return it.state === "working"; }).length;
+      line = n > 1 ? "Claude is working on " + n + " requests."
+        : "Claude is working on: “" + (claude.on || "your request") + "”" + (w && w.at ? " (" + mmss(Date.now() - w.at) + ")" : "");
+      if (claude.free) line += " You can ask for more.";
+    }
     else if (claude.claude === "listening") line = "Claude is ready for the next request.";
     else line = "Claude is not in the call loop right now (it may be busy in its own window). Requests wait for it.";
     if (claude.queue > 0 && phase !== "ended") line += " " + claude.queue + " more waiting.";
@@ -439,7 +445,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     if (m.type === "hello") {
       ["keyPresent", "keySource", "keyHint", "configFile", "model", "project", "focus",
        "idleMinutes", "maxMinutes", "pricePerMinute"].forEach(function (k) { if (k in m) CFG[k] = m[k]; });
-      claude = { claude: m.claude, queue: m.queue || 0, on: m.on || "" };
+      claude = { claude: m.claude, queue: m.queue || 0, on: m.on || "", free: Boolean(m.free) };
       if (Array.isArray(m.items)) setItems(m.items);
       if (Array.isArray(m.pending)) onAttachments(m.pending);
       noteServerState(m.state);
@@ -458,8 +464,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
       return;
     }
     if (m.type === "status") {
-      if (m.claude === "working" && claude.claude !== "working") workingSince = Date.now();
-      claude = { claude: m.claude, queue: m.queue || 0, on: m.on || "" };
+      claude = { claude: m.claude, queue: m.queue || 0, on: m.on || "", free: Boolean(m.free) };
       if (Array.isArray(m.items)) setItems(m.items);
       noteServerState(m.state);
       renderClaude();
@@ -467,8 +472,8 @@ button.small { padding: 6px 10px; font-size: 14px; }
     }
     if (m.type === "working") {
       lastActivity = Date.now();
-      workingSince = Date.now();
-      hidePerm();
+      latestId = m.id;
+      if (!othersMayAsk(m.id)) hidePerm();
       var withFiles = m.files ? " with " + m.files + " file(s) you shared" : "";
       addLine("Claude", "working on “" + m.text + "”" + withFiles, "work");
       if (phase === "live") setStatus("Claude is working.", m.text);
@@ -477,10 +482,10 @@ button.small { padding: 6px 10px; font-size: 14px; }
         + (m.files ? " The user shared " + m.files + " file(s) with this request." : ""));
       return;
     }
-    if (m.type === "say") { claudeResponded(); onSay(m); return; }
+    if (m.type === "say") { claudeResponded(m.id); onSay(m); return; }
     if (m.type === "attachments") { onAttachments(m.pending || [], m.removed); return; }
     if (m.type === "cancelled") {
-      hidePerm(true);
+      if (!othersMayAsk(m.id)) hidePerm(true);
       // The Requests list still has it (the status frame follows this one), so it can say what went with it.
       var dropped = rows[m.id] ? rows[m.id].it : null;
       addLine("Call", m.was === "queued"
@@ -490,16 +495,16 @@ button.small { padding: 6px 10px; font-size: 14px; }
       return;
     }
     if (m.type === "instruct") {
-      hidePerm(true);
+      if (!othersMayAsk("")) hidePerm(true);
       // Not speech: it changes how the voice behaves (listening mode) for the rest of the call.
       addLine("Call", "Claude told the voice: " + m.text, "note");
       if (m.mode === "listening") listening = true;
-      else if (m.mode === "normal") listening = false;
       claudeResponded();
       instruct(m.text);
+      if (m.mode === "normal") stopListening();
       return;
     }
-    if (m.type === "confirm") { showConfirm(m); return; }
+    if (m.type === "confirm") { m.until = Date.now() + (m.seconds || 110) * 1000; showConfirm(m); return; }
     if (m.type === "confirm_done") {
       confirmQueue = confirmQueue.filter(function (q) { return q.id !== m.id; });
       if (m.expired) addLine("Call", "an approval request timed out, so Claude will not do it", "note");
@@ -536,15 +541,18 @@ button.small { padding: 6px 10px; font-size: 14px; }
      under the id of the request they belong to. Typed requests have none and go out as null. */
   function onSay(m) {
     lastActivity = Date.now();
-    hidePerm();
-    // Any question in the answer (or "there is more"): a bare "ok" after it is a reply, not small talk.
-    if (m.final) claudeAsked = /[?？]|ask if you want the rest\.$/.test(m.text);
+    if (!othersMayAsk(m.id)) hidePerm();
+    /* Any question in the answer (or "there is more"): a bare "ok" after it is a reply, not small
+       talk. Until the user's next request, whatever another job answers in between. */
+    if (m.final && /[?？]|ask if you want the rest\.$/.test(m.text)) claudeAsked = true;
     flushSaid();   // whatever the voice said before this answer belongs above it
     var shown = (typeof m.display === "string" && m.display) || (Array.isArray(m.files) && m.files.length) ? addScreen(m) : null;
-    var li = addLine("Claude", m.text, m.final ? "claude" : "progress");
+    // m.about is there when the user could take this for the answer to something else.
+    var which = m.about && m.id ? m.id : "";
+    var li = addLine("Claude", (which ? which + ": " : "") + m.text, m.final ? "claude" : "progress");
     if (shown) addShowButton(li, shown);
     // Claude's line usually says it is on screen already; say it only when it does not.
-    if (phase === "live") setStatus(m.final ? "Claude answered." : "Claude is still working.", m.text + (shown && !/on (?:your |the )?screen/i.test(m.text) ? " (details on screen)" : ""));
+    if (phase === "live") setStatus(m.final ? "Claude answered" + (which ? " " + which : "") + "." : "Claude is still working" + (which ? " on " + which : "") + ".", m.text + (shown && !/on (?:your |the )?screen/i.test(m.text) ? " (details on screen)" : ""));
     /* The voice only learns THAT something is on screen, never what: display text and files stay
        on this computer. Said before the answer, so the voice can point the user at the page. */
     if (shown) thinking(lastOf(m.delegationIds), "Claude also put details on the user's screen, on the call page.");
@@ -554,9 +562,27 @@ button.small { padding: 6px 10px; font-size: 14px; }
       thinking(null, "Claude saw what the user just said and has nothing to add: " + m.text);
       return;
     }
-    commentary(lastOf(m.delegationIds), m.final
-      ? "Claude's answer: " + m.text
-      : "Progress note from Claude (the work is still running): " + m.text);
+    var content = !m.about ? (m.final ? "Claude's answer: " : "Progress note from Claude (the work is still running): ") + m.text
+      : m.final ? "Claude's answer to “" + m.about + "” (other requests are open or newer, so first say in a few words which one this answers): " + m.text
+      : "Progress note from Claude on “" + m.about + "” (still running; say in a few words which request it is about): " + m.text;
+    /* Work in the background finishes whenever it does. The user who asked not to be interrupted is
+       not interrupted: it is on the page now and spoken when the dictation is over. What Claude says
+       to the request it just got (such as "listening mode on") is spoken at once. */
+    if (listening && m.about && m.id !== latestId) { held.push([lastOf(m.delegationIds), content]); return; }
+    commentary(lastOf(m.delegationIds), content);
+  }
+
+  function stopListening() {
+    listening = false;
+    held.splice(0).forEach(function (h) { commentary(h[0], h[1]); });
+  }
+
+  /* True while a permission prompt can still belong to other work than the request that just moved:
+     several run at once, and the prompt does not say whose it is. The main session waits on its own
+     prompt, so when it moves, only work in the background can still have one. */
+  function othersMayAsk(id) {
+    var mine = items.filter(function (it) { return it.id === id; })[0], main = !mine || !mine.bg;
+    return items.some(function (it) { return it.id !== id && it.state !== "queued" && (it.bg || !main); });
   }
 
   /* -------------------------------------------------------- the voice -- */
@@ -807,6 +833,10 @@ button.small { padding: 6px 10px; font-size: 14px; }
       return true;
     }
     addLine("Call", "you said stop, so the page is stopping " + target.id, "note");
+    // With more than one open, the user has to hear which one it was.
+    var told = items.length > 1
+      ? "The user cancelled one of Claude's requests: “" + String(target.text || target.id).slice(0, 80) + "”. Say only that this one is cancelled; the others go on."
+      : "The user cancelled Claude's request. Say only: Cancelled.";
     setStatus("Stopping " + target.id + "...", "You said “" + t + "”.");
     api("/cancel", { id: target.id }).then(function (r) {
       if (!r.ok) {
@@ -814,7 +844,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
         commentary(null, "Tell the user, briefly: Claude had already finished that, so there was nothing to stop.");
         return;
       }
-      commentary(null, "The user cancelled Claude's request. Say only: Cancelled.");
+      commentary(null, told);
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (phase !== "live") return;
         var queued = (j.was || target.state) === "queued";
@@ -838,7 +868,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     if (recent.length > 24) recent.shift();
     sinceHandover.push(t);
     post("user", t);
-    if (listening && STOP_CUE.test(t)) listening = false;
+    if (listening && STOP_CUE.test(t)) stopListening();
     armOverhear();
     if (HANGUP.test(t) && phase === "live") {
       instruct("The user is ending the call. Say a short goodbye, nothing else.");
@@ -900,7 +930,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
 
   async function onDelegation(id) {
     if (!id) return;
-    listening = false;   // in listening mode the voice delegates only on the user's stop cue
+    if (listening) stopListening();   // in listening mode the voice delegates only on the user's stop cue
     delegating++;
     try {
       await userQuiet(1000, 5000);
@@ -945,8 +975,11 @@ button.small { padding: 6px 10px; font-size: 14px; }
        (the voice may have left the mode without handing anything over). */
   var AWAIT_MAX_MS = 30000, LISTEN_QUIET_MS = 60000;
 
-  function claudeResponded() {
+  // A word about other work (id) is no response to the latest hand-over.
+  function claudeResponded(id) {
+    if (id && awaitingId && id !== awaitingId) return;
     awaitingSince = 0;
+    awaitingId = "";
     if (sinceHandover.length) armOverhear();
   }
 
@@ -958,7 +991,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
     var dictated = false;
     if (listening) {
       if (now - lastHeardAt < LISTEN_QUIET_MS) { overhearTimer = setTimeout(overhear, 5000); return; }
-      listening = false;
+      stopListening();
       dictated = true;
     }
     // Someone is still talking, or the voice may be about to delegate after its reply: look again.
@@ -1010,10 +1043,10 @@ button.small { padding: 6px 10px; font-size: 14px; }
     if (source === "aside") {
       addLine("Call", j.aside ? "Claude is busy and the voice answered that, so it went to Claude as a side note, not a new task"
         : "the voice did not pass that on, so it went to Claude directly", "note");
-      if (!j.aside && !j.attached && !j.answered) awaitingSince = Date.now();
+      if (!j.aside && !j.attached && !j.answered) { awaitingSince = Date.now(); awaitingId = j.id; }
       return;
     }
-    if (!j.attached && !j.answered) awaitingSince = Date.now();
+    if (!j.attached && !j.answered) { awaitingSince = Date.now(); awaitingId = j.id; }
     if (j.answered) {
       commentary(id, "Claude has already answered this; you passed its answer on just now. Say nothing more about it unless the user asks.");
       return;
@@ -1024,11 +1057,21 @@ button.small { padding: 6px 10px; font-size: 14px; }
     }
     // The voice did not hand this over, so it is not waiting on it: no notices about a queue.
     if (source === "overheard") return;
-    if (!j.claudeWaiting && j.ahead > 0) {
-      commentary(id, "Claude is still busy with an earlier request. Tell the user this one is queued and Claude will get to it next" + (j.ahead > 1 ? " (" + j.ahead + " ahead of it)" : "") + ".");
-    } else if (!j.claudeWaiting && j.claude === "away") {
+    if (j.claudeWaiting) return;
+    if (j.claude === "away") {
       commentary(id, "Tell the user: Claude is not listening on the call right now, it may be busy in its own window. The request is saved and Claude will pick it up when it comes back.");
-    }
+    } else setTimeout(function () { stillQueued(id, j.id); }, QUEUED_MS);
+  }
+
+  /* Slow work runs in the background, so Claude is usually back for the next request within seconds.
+     "It is queued" is said only about one that really waits, with what is ahead of it by then. */
+  var QUEUED_MS = 8000;
+  function stillQueued(delegationId, id) {
+    var waiting = items.filter(function (it) { return it.state === "queued"; }).map(function (it) { return it.id; });
+    var n = waiting.indexOf(id);
+    if (phase !== "live" || listening || n < 0) return;
+    commentary(delegationId, "Claude has not picked this one up yet. Tell the user it is queued and Claude will get to it "
+      + (n ? "soon (" + n + " ahead of it)" : "next") + ".");
   }
 
   /* ------------------------------------------------------- hanging up -- */
@@ -1134,10 +1177,10 @@ button.small { padding: 6px 10px; font-size: 14px; }
      swapped in under the pointer must never collect a click meant for the one before it. */
   function showConfirm(m) {
     if (confirmOpen) { confirmQueue.push(m); return; }
-    confirmOpen = { id: m.id, until: Date.now() + (m.seconds || 110) * 1000 };
+    confirmOpen = { id: m.id, until: m.until };   // from when Claude asked: a card that waited its turn has less left
     $("approve").disabled = true;
     setTimeout(function () { if (confirmOpen && confirmOpen.id === m.id) $("approve").disabled = false; }, 900);
-    $("confirmWhy").textContent = m.why || "Claude wants to do this:";
+    $("confirmWhy").textContent = (m.request ? "For " + m.request + ": " : "") + (m.why || "Claude wants to do this:");
     $("confirmAction").textContent = m.action;
     $("confirmBox").hidden = false;
     $("confirmBox").scrollIntoView({ block: "center", behavior: "smooth" });
@@ -2236,6 +2279,7 @@ button.small { padding: 6px 10px; font-size: 14px; }
       if (!r.ok) { addLine("Error", j.error || "Claude did not get that.", "err"); return; }
       // Nothing delegated it, so its answer reaches the voice as commentary with no delegation id.
       lastActivity = Date.now();
+      claudeAsked = false;   // a typed request answers Claude's question just as a spoken one does
     } catch (err) {
       addLine("Error", "Claude did not get that: " + String((err && err.message) || err), "err");
     } finally {

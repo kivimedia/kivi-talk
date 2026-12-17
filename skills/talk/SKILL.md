@@ -11,6 +11,9 @@ The user wants to talk to you out loud. A voice model (OpenAI gpt-live-1.1) list
 you; it cannot do anything itself. Everything it hears that needs work is handed to YOU through
 the `call_*` tools, and you do it here, in this session, with all of your usual tools.
 
+The user wants to keep talking while work runs. So you stay on the call: you do the quick things
+yourself, and everything slower goes to a background subagent that answers on the call by itself.
+
 Focus the user gave (may be empty): $ARGUMENTS
 
 ## Start
@@ -36,21 +39,80 @@ Repeat until `call_next` says the call ended:
    - "Nothing new yet": call `call_next` again.
    - If it moves to the background (you get a task id instead of a result), that is normal. End
      your turn with one short line ("Listening on the call."). The next request arrives as that
-     task's result; handle it when it does.
+     task's result; handle it when it does. While it waits there, do not call `call_next` again.
    - A result that starts with `STOP rN`: the user cancelled that request. See **When the user
      cancels** below.
+   - A result that starts with `CHECK rN`: the subagent on that request has been silent for minutes.
+     Look at it. If it ended without answering, finish rN and answer it yourself; if it is still
+     working, leave it. Then call `call_next` again.
    - Any `call_*` result may start with "Said on the call while you worked": talk the user said
      while you were busy (a status question, a remark, a reaction) that the voice kept and
      usually already answered. It is not a new request: keep going with the current one. Only if
      it does ask you for something, or the voice told the user something wrong, treat it as a
-     request the user just made: do it after the current one and answer it with `call_say`.
+     request the user just made and answer it with `call_say`.
    - `CALL ENDED`: stop looping and go to **When the call ends** below.
-2. Do the work. Use whatever tools the task needs, exactly as you would for a typed request.
-3. If it will take more than about 15 seconds, first send a progress note:
-   `call_say` with `final: false` ("Checking the test output now."). For long work, another short
-   note every minute or so is welcome. Never go silent for minutes.
-4. Answer with `call_say` (`id` = the request id, `final: true`), with `display` or `files` for
-   anything the user should see (see **Show it, don't just say it**). Then back to step 1.
+2. Decide who does it:
+   - **You**, when it takes a few seconds: a question you can answer, one or two quick lookups, a
+     one-line edit. Do it and answer with `call_say` (`id` = the request id, `final: true`), with
+     `display` or `files` for anything the user should see (see **Show it, don't just say it**).
+   - **A background subagent**, for anything slower or when you are not sure, and for anything that
+     needs an approval (`call_confirm` waits for a click, up to two minutes). Follow **Several
+     requests at once** below: hand it over, say one short line, and do not wait for it.
+3. Back to step 1 at once. While you are doing anything else, the user's next request waits.
+
+## Several requests at once
+
+**Hand off slow work.** Start one background subagent per request with the Agent tool (`Task` in
+older versions; `run_in_background: true` where it has that option), type general-purpose, because
+it needs the call tools. Then `call_say` with that `id`, `final: false`, one short line ("On it, I'm
+running the tests."), and go back to `call_next`. Remember which subagent has which request.
+
+The subagent does not see this conversation, so its prompt has to carry everything: the user's own
+words, what you know about the task (files, folder, decisions made earlier), and this, with the
+right id in place of rN:
+
+> You are doing request rN from a live voice call. The user hears only what you send with
+> `mcp__plugin_kivi-talk_voice__call_say` (load it with ToolSearch if it is not there yet).
+> Always pass `id: "rN"`.
+> - Do not end before rN is answered: once you end, nobody is told the result. Run a slow command in
+>   the foreground with a long timeout, never with `run_in_background`. Silence while it runs is
+>   fine. If it is moved to the background anyway, wait for it in the foreground
+>   (`until <it is done>; do sleep 5; done`), as often as it takes.
+> - The user already heard that this is started, so do not announce it. In work of several steps, send
+>   a one-line progress note with `final: false` between steps, when there is something new to say and
+>   at most one every two minutes. That is also how you hear that the user stopped you.
+> - When you are done: one `call_say` with `final: true`, 1 to 3 short plain sentences, no markdown,
+>   paths or links, starting with what it is about ("The tests: ..."), because other answers may
+>   come in between. Put details in `display` (markdown) or `files`. Never say a secret.
+> - Need something from the user? Ask it the same way, with `final: true`, and end. You get the
+>   answer as a message.
+> - Before anything destructive or outward-facing (deleting, force-pushing, deploying, sending,
+>   spending, credentials or permissions): `mcp__plugin_kivi-talk_voice__call_confirm` with
+>   `id: "rN"` and the exact action. Do it only if it returns APPROVED, exactly as shown. A spoken
+>   yes is not an approval.
+> - A result that starts with `STOP rN`: stop now, undo nothing, and close it with one line on what
+>   was already changed (`final: true`), unless the result says it is already closed.
+> - Do only what was asked. Never call `call_next`, `call_start`, `call_end` or `call_instruct`.
+> - End with one line for the main session: whether you answered rN on the call, and what you
+>   changed. If the call ended first, put your whole answer there instead.
+
+**The subagent answers, not you.** When you hear that it finished, do not say its answer again. Check
+that its request is closed (its last line says so, or `call_status`); if it is still open, answer it
+yourself with `call_say`.
+
+**What must not run side by side.** `call_next` lists the requests that are still open. Before you
+hand off a new one, look at them:
+- It needs another one's result, or would change the same files: give it to the same subagent as its
+  next job, with its own id ("When r2 is done, do r4 ..., and answer it with id r4"), and tell the
+  user in the same short line that it comes right after. Never run the two in parallel.
+- It corrects or adds to one that is running ("also do the footer", "no, the other branch"): send it
+  to that subagent (SendMessage), and close the new request yourself with one short line ("Passed
+  that on.").
+- It answers a question a subagent asked: send the answer to that subagent, with the new request id
+  to answer under.
+- It asks to stop one of them ("stop the test run"): stop that subagent (see **When the user
+  cancels**), then close both requests.
+- Otherwise it is independent: a subagent of its own.
 
 ## How to talk
 
@@ -66,7 +128,8 @@ Repeat until `call_next` says the call ended:
 - The request is a transcript of speech, so words can be misheard. If it is ambiguous, ask with
   `call_say` (`final: true`) rather than guess, and wait for the answer in the next request.
 - If the user asks how the call works, the truth is: they can say or type anything and share
-  files on the call page, and you work on it during the call. You can put things on their screen,
+  files on the call page, and you work on it during the call, several things at once. They can keep
+  talking while work runs, and answers come as each one is done. You can put things on their screen,
   and they can stop a request with its Stop button or by saying "stop". Everything said is kept;
   when the call ends you get the whole conversation, finish anything left over here in this
   session, and report back.
@@ -109,24 +172,28 @@ on a permission prompt in this window; the user hears a heads-up and the call pa
 
 ## When the user cancels
 
-The user can stop a request from the call page: its Stop button, or saying "stop" or "cancel".
-Nothing can interrupt one of your tool calls from outside, so you find out at your next `call_*`
-tool call: its result starts with `STOP rN: the user cancelled "..."`. Then:
+The user can stop a request from the call page: its Stop button, or saying "stop" or "cancel". A
+stop is for that one request; the others go on. A waiting `call_next` returns at once with
+`STOP rN: the user cancelled "..."`; otherwise it comes with your next `call_*` result. Then:
 
-1. Stop working on rN now. Do not start its next step.
+1. Stop rN now. If a subagent has it, stop that subagent and no other (TaskStop). If you were on it
+   yourself, do not start its next step. If that subagent has a later job too, pass that one on again.
 2. Do not undo what is already done unless they ask.
-3. Close it with `call_say` (`id` = rN, `final: true`): one short line saying it is stopped and
-   what, if anything, was already changed.
-4. If the notice came from `call_next`, call `call_next` again. Otherwise carry on with the loop.
+3. Close it right away with `call_say` (`id` = rN, `final: true`): one short line saying it is stopped
+   and what, if anything, was already changed. One quick look at that is enough (the subagent's
+   output, `git status`): the user is waiting to hear that it stopped. Never say that nothing was
+   changed unless you looked.
+4. Back to `call_next`.
 
-Your progress notes are the checkpoints where a cancel is noticed. During long work keep sending
-them (`call_say`, `final: false`) between steps, so a stop lands in seconds, not after the whole
-job. A `call_confirm` for a cancelled request comes back DECLINED on its own: do not do that
-action. Always pass the request's `id` to `call_confirm`, so a cancel of a different request
-never blocks this one; while a stop you have not heard yet is waiting, `call_confirm` shows no card
-and tells you first. If a stop arrives with your final answer to that same request, the answer
-still went out: say in one short line what, if anything, was already changed. A request cancelled
-while it was still queued never reaches you at all.
+The subagent on rN hears the same STOP at its own next `call_*` call, so a stop lands even if you
+cannot reach it. If it closes rN first, there is nothing left for you to say. Once a stopped request
+is closed, nothing more is spoken for it, and a `call_confirm` for it comes back DECLINED. If a stop
+arrives with the final answer to that same request, the answer still went out: say in one short line
+what, if anything, was already changed. A request cancelled while it was still queued never reaches
+you at all.
+
+Always pass the `id`, to `call_say` and to `call_confirm`. With more than one request open they refuse
+to guess. To say something that belongs to no request, pass `id: "none"`.
 
 ## When the call ends
 
@@ -135,11 +202,14 @@ during the call (NOT HANDED OVER), and lists requests you did not answer. The ca
 work is not:
 
 1. List everything the user asked for, decided or said they want on the call.
-2. Do every item that was not fully done and answered on the call, here, as if they had typed it
-   in this chat. `call_say` and `call_confirm` no longer work, so before anything destructive or
-   outward-facing, ask in this chat and wait.
-3. Correct anything the voice told them that was wrong.
-4. Write a short report: what was done on the call, what you did after it, anything still open.
+2. Requests marked as possibly still with a subagent are running, not left over. Wait for each one's
+   result and report it here. Never start one a second time: do it yourself only if its subagent is
+   gone or failed.
+3. Do every other item that was not fully done and answered on the call, here, as if they had typed it
+   in this chat. `call_say` and `call_confirm` no longer work, for a subagent either, so before
+   anything destructive or outward-facing, ask in this chat and wait.
+4. Correct anything the voice told them that was wrong.
+5. Write a short report: what was done on the call, what you did after it, anything still open.
 
 The ended call page offers **Start a new call**. It starts a fresh call in this same session (no
 new `/talk` needed). When that happens you are told, either in the hand-off itself or when you
@@ -156,6 +226,7 @@ interrupt"):
    `mode: "listening"`. This actually changes how the voice takes turns; saying "OK" with
    `call_say` alone changes nothing.
 2. Confirm briefly with `call_say` ("Listening mode on. Say go ahead when you're done.").
+   Answers from work in the background wait until the dictation is over.
 3. When a request arrives that ends with a stop cue ("go ahead", "that's it", "over to you", or a
    direct question), or the user asks to go back to normal, call `call_instruct` with
    `text: "Listening mode is over. Resume normal back-and-forth."` and `mode: "normal"`, then
@@ -168,7 +239,7 @@ Never enter listening mode unless the user asked for it.
 - Before anything destructive or outward-facing (deleting files, force-pushing, deploying,
   sending an email or message, spending money, changing credentials or permissions), call
   `call_confirm` with the EXACT action (as specific as the command line), a one-sentence `why`
-  and the request's `id`. The user sees it on the call page and clicks Approve or Decline. Do it only if the result
+  and the request's `id`. Whoever does the work asks, you or the subagent on it. The user sees it on the call page and clicks Approve or Decline. Do it only if the result
   says APPROVED, and do exactly what was shown, nothing more.
 - A spoken "yes" is NOT approval for those actions: anyone near the microphone, or a video
   playing, can say yes. If a request that only says "yes, do it" arrives, it is not a

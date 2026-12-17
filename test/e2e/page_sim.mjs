@@ -13,7 +13,9 @@
  * Claude's side is driven with the MCP tools (call_next / call_say / call_instruct). The hooks'
  * side (/notify) is driven with the hook token, the way hooks/guard.mjs does it.
  *
- * No OpenAI call, no Claude session, no cost. About 5 minutes. Screenshots of the new cards go
+ * 23-27 are 0.7.0: several requests at once, answered by subagents in any order.
+ *
+ * No OpenAI call, no Claude session, no cost. About 7 minutes. Screenshots of the new cards go
  * to test/e2e/out/ (gitignored).
  *
  * Usage: node test/e2e/page_sim.mjs            all scenarios
@@ -1356,6 +1358,145 @@ def(22, "0.6.5: after End call the page offers Start a new call, and the new cal
   await live(page, { type: "session.started" });
   await until(async () => JSON.parse(await b.tool("call_status")).state === "live", 6000, "the bridge to see the new call live");
   check(true, "the new call went live");
+});
+
+/* ------------------------------------- 0.7.0 several requests at once -- */
+
+const claudeLine = (page) => page.$eval("#claudeLine", (el) => el.textContent);
+
+/* The user asks for something and the voice delegates it, with nobody waiting for it yet. */
+async function ask(page, text, id) {
+  await userSays(page, text);
+  await sleep(1000);
+  await delegation(page, id);
+  await sleep(150);
+  await voiceSays(page, "On it.");
+}
+const inBridge = (b, id, where) => until(async () => JSON.parse(await b.tool("call_status"))[where].some((r) => r.id === id), 8000, `${id} ${where}`);
+
+def(23, "0.7.0: a second request is picked up while the first still runs, and each answer says whose it is", async ({ b, page, check, info }) => {
+  const r1 = await delegate(b, page, "Run the full test suite.", "d23a");
+  check(/^REQUEST r1 /.test(r1.text), "r1 is with Claude", firstLine(r1.text));
+  await b.tool("call_say", { id: "r1", text: "On it, running the tests.", final: false });
+  const t0 = Date.now();
+  const r2 = await delegate(b, page, "What branch am I on?", "d23b");
+  check(/^REQUEST r2 /.test(r2.text) && /Also open right now: r1 "Run the full test suite\."/.test(r2.text), "r2 reached Claude with r1 still open, and Claude is told so", `${((r2.at - t0) / 1000).toFixed(1)}s after the user started asking`);
+  const main = timed(b.tool("call_next", { wait_seconds: 60 }));
+  await until(async () => /2 requests/.test(await claudeLine(page)), 5000, "the status line to count both").catch(() => {});
+  const line = await claudeLine(page);
+  check(line === "Claude is working on 2 requests. You can ask for more.", "the status line says so, and that Claude can take more", line);
+  const rows = await reqRows(page);
+  check(rows.length === 2 && rows.every((r) => / · working \d+:\d\d · /.test(r.label) && r.btn), "two rows, both working, each with its own Stop", rows.map((r) => r.label).join(" | "));
+  info("screenshots: " + await shots(page, "parallel", "#statusBox"));
+
+  await b.tool("call_say", { id: "r2", text: "You are on feature voice." });
+  const a2 = await until(async () => (await commentaries(page)).find((m) => m.content.includes("feature voice")), 4000, "r2's answer as commentary");
+  check(a2.delegation_id === "d23b" && a2.content.startsWith("Claude's answer to “What branch am I on?”") && /which one this answers/.test(a2.content), "r2's answer goes out first, under its own delegation, named", a2.content);
+  check(JSON.parse(await b.tool("call_status")).inFlight.map((r) => r.id).join() === "r1", "r1 is still open");
+  await sleep(1500);
+  check(/^Claude is working on: “Run the full test suite\.” \(\d+:\d\d\) You can ask for more\.$/.test(await claudeLine(page)), "the status line is back to the one that still runs, with its own clock", await claudeLine(page));
+  await b.tool("call_say", { id: "r1", text: "All tests pass." });
+  const a1 = await until(async () => (await commentaries(page)).find((m) => m.content.includes("All tests pass.")), 4000, "r1's answer as commentary");
+  check(a1.delegation_id === "d23a" && a1.content.startsWith("Claude's answer to “Run the full test suite.”"), "r1's answer comes last and says it is r1's", a1.content);
+  const log = await logLines(page);
+  check(log.some((l) => l.cls === "claude" && l.text === "r2: You are on feature voice.") && log.some((l) => l.cls === "claude" && l.text === "r1: All tests pass."), "the page log says which request each line answers");
+  check(!(await toVoice(page)).some((m) => /queued|ahead of it/i.test(m.content)), "the voice was never told that anything was queued");
+  await page.click("#go");
+  await live(page, { type: "session.closed" });
+  await main;
+});
+
+def(24, "0.7.0: 'queued' is said only when a request really waits", async ({ b, page, check }) => {
+  await delegate(b, page, "Rename the helper.", "d24a");
+  await ask(page, "What time is it?", "d24b");
+  await inBridge(b, "r2", "queued");
+  await sleep(1500);   // Claude hands r1 off and comes back for r2 a moment later
+  check(/^REQUEST r2 /.test(await b.tool("call_next", { wait_seconds: 5 })), "r2 was picked up a moment later");
+  await sleep(9000);
+  check(!(await toVoice(page)).some((m) => /queued/i.test(m.content)), "the voice never said r2 was queued");
+  await ask(page, "And what day is it?", "d24c");
+  const c = await until(async () => (await commentaries(page)).find((m) => m.delegation_id === "d24c"), 14000, "the notice for a request that does wait");
+  check(/has not picked this one up yet/.test(c.content) && /queued/.test(c.content) && !/ahead of it/.test(c.content), "r3 does wait, so the voice says it is queued, with nothing ahead of it (r1 and r2 are not in the queue)", c.content);
+});
+
+def(25, "0.7.0: an answer from the background does not talk over dictation", async ({ b, page, check }) => {
+  await delegate(b, page, "Run the full test suite.", "d25a");
+  await delegate(b, page, "Let me dictate, do not interrupt me.", "d25b");
+  await b.tool("call_instruct", { text: "You are now in listening mode.", mode: "listening" });
+  await b.tool("call_say", { id: "r2", text: "Listening mode on." });
+  const on = await until(async () => (await commentaries(page)).find((m) => m.content.includes("Listening mode on.")), 4000, "the confirmation");
+  check(Boolean(on), "the confirmation of listening mode itself is spoken", on.content);
+  await userSays(page, "First note, the login page needs a dark mode.");
+  await b.tool("call_say", { id: "r1", text: "All tests pass." });
+  await until(async () => (await logLines(page)).some((l) => /All tests pass\./.test(l.text)), 4000, "the answer in the page log");
+  await sleep(1500);
+  check(!(await commentaries(page)).some((m) => /All tests pass/.test(m.content)), "r1's answer is on the page but not given to the voice while the user dictates");
+  await b.tool("call_instruct", { text: "Listening mode is over. Resume normal back-and-forth.", mode: "normal" });
+  const late = await until(async () => (await commentaries(page)).find((m) => /All tests pass/.test(m.content)), 4000, "the held answer");
+  check(late.delegation_id === "d25a", "it is spoken once the dictation is over", late.content);
+});
+
+def(26, "0.7.0: a permission banner and approval cards with several jobs running", async ({ b, page, check, info }) => {
+  await delegate(b, page, "Deploy the docs.", "d26a");
+  await delegate(b, page, "Publish the package.", "d26b");
+  const main = b.tool("call_next", { wait_seconds: 120 });
+  await until(async () => (await reqRows(page)).length === 2, 5000, "both rows");
+  const hidden = () => page.evaluate(() => document.getElementById("permBox").hidden);
+  await hookPost(b, "/notify", { text: "Claude needs your permission to use Bash", kind: "permission" });
+  await until(async () => !(await hidden()), 4000, "the permission banner");
+  await b.tool("call_say", { id: "r2", text: "Packing it now.", final: false });
+  await until(async () => (await logLines(page)).some((l) => /Packing it now/.test(l.text)), 4000, "r2's note");
+  check(!(await hidden()), "r2 moving on does not take down a prompt that may be r1's");
+
+  const one = timed(b.tool("call_confirm", { id: "r1", action: "vercel deploy --prod", why: "Deploy the docs." }));
+  const shown = () => page.evaluate(() => ({ open: !document.getElementById("confirmBox").hidden, why: document.getElementById("confirmWhy").textContent, action: document.getElementById("confirmAction").textContent, clock: document.getElementById("confirmClock").textContent }));
+  await until(async () => (await shown()).open, 5000, "the first card");
+  const two = timed(b.tool("call_confirm", { id: "r2", action: "npm publish", why: "Publish the package." }));
+  await sleep(6000);
+  const first = await shown();
+  check(first.action === "vercel deploy --prod" && first.why === "For r1: Deploy the docs.", "the card says which request it is for", first.why);
+  info("screenshots: " + await shots(page, "approval-parallel", "#confirmBox"));
+  await page.click("#approve");
+  check(/^APPROVED: .*vercel deploy --prod$/.test((await one).text), "r1's approval goes to r1");
+  await until(async () => (await shown()).action === "npm publish" && (await shown()).open, 4000, "the second card");
+  await sleep(1200);
+  const second = await shown();
+  check(second.why === "For r2: Publish the package.", "then r2's card", second.why);
+  check(Number.parseInt(second.clock, 10) <= 105, "its clock counts from when Claude asked, not from when it came up", second.clock);
+  await page.click("#decline");
+  check(/^DECLINED/.test((await two).text), "r2's answer goes to r2");
+  await b.tool("call_say", { id: "r2", text: "Not published." });
+  await b.tool("call_say", { id: "r1", text: "Deployed." });
+  await until(hidden, 4000, "the banner to hide when the last job moves").catch(() => {});
+  check(await hidden(), "with nothing else running, the banner goes");
+  await page.click("#go");
+  await live(page, { type: "session.closed" });
+  await main;
+});
+
+def(27, "0.7.0: a question from one job survives another job's answer; a spoken stop says which one it stopped", async ({ b, page, check }) => {
+  await delegate(b, page, "Fix the typo in the changelog.", "d27a");
+  await delegate(b, page, "Run the full test suite.", "d27b");
+  const next = timed(b.tool("call_next", { wait_seconds: 30 }));
+  await b.tool("call_say", { id: "r1", text: "Should I also update the README?" });
+  await voiceSays(page, "About the changelog: should Claude also update the README?");
+  await b.tool("call_say", { id: "r2", text: "Half of the tests are done.", final: true });
+  await sleep(1200);
+  await userSays(page, "OK.");
+  const r3 = await next;
+  check(/^REQUEST r3 \(/.test(r3.text) && r3.text.includes('"OK."'), "a bare 'OK.' is still the reply to r1's question, and reaches Claude", firstLine(r3.text));
+
+  const main = timed(b.tool("call_next", { wait_seconds: 60 }));
+  await page.type("#typed", "Build the docs.");
+  await page.keyboard.press("Enter");
+  await main;   // r4
+  const main2 = timed(b.tool("call_next", { wait_seconds: 60 }));
+  await until(async () => (await reqRows(page)).filter((r) => /working/.test(r.label)).length === 2, 5000, "r3 and r4 working");
+  await userSays(page, "Stop.");
+  const s = await main2;
+  check(/^STOP r4: the user cancelled "Build the docs\."/.test(s.text) && !/STOP r3/.test(s.text), "'Stop.' stops the newest one only", firstLine(s.text));
+  const c = await until(async () => (await commentaries(page)).find((m) => /cancelled one of Claude's requests/.test(m.content)), 4000, "the voice to hear which one");
+  check(c.content.includes("“Build the docs.”") && /others go on/.test(c.content), "the voice says which one, so the user can tell", c.content);
 });
 
 /* ---------------------------------------------------------------- run -- */
