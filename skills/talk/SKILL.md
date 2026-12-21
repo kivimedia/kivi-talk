@@ -1,13 +1,13 @@
 ---
 name: talk
-description: Start a voice call with this Claude session. The user talks out loud (OpenAI gpt-live-1.1 voice, their own key); you do the work here with your normal tools and answer out loud. Only when the user runs /talk.
+description: Start a voice call with this Claude session. The user talks out loud (OpenAI gpt-live-1.2 voice, their own key); you do the work here with your normal tools and answer out loud. Only when the user runs /talk.
 argument-hint: "[what you want to work on]"
 disable-model-invocation: true
 ---
 
 # Voice call with the user
 
-The user wants to talk to you out loud. A voice model (OpenAI gpt-live-1.1) listens and speaks for
+The user wants to talk to you out loud. A voice model (OpenAI gpt-live-1.2) listens and speaks for
 you; it cannot do anything itself. Everything it hears that needs work is handed to YOU through
 the `call_*` tools, and you do it here, in this session, with all of your usual tools.
 
