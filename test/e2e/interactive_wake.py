@@ -43,7 +43,9 @@ env = dict(os.environ,
 # for by voice has to get through on the plugin's classifierContext note (or on its own merits).
 AUTO = os.environ.get("AUTO") == "1"
 args = ["claude", "--plugin-dir", PLUGIN, "--permission-mode", "auto" if AUTO else "acceptEdits",
-        "--allowedTools", "Glob", "Read", "Grep", "Bash(ls:*)", "Bash(find:*)", "Bash(wc:*)"]
+        "--allowedTools", "Glob", "Read", "Grep", "Bash(ls:*)", "Bash(find:*)", "Bash(wc:*)",
+        # The plugin does not approve its own call tools (0.7.2): allowed here, as a user would.
+        *["mcp__plugin_kivi-talk_voice__call_" + t for t in ("start", "next", "say", "instruct", "confirm", "end", "status")]]
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(WORK)

@@ -86,7 +86,9 @@ say("question audio", WAV);
 /* ------------------------------------------------------------ claude -- */
 const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_OPENAI_API_KEY: KEY, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
 delete env["OPENAI_API_KEY"];
-const allowed = ["Glob", "Read", "Grep", "Write", "Bash(ls:*)", "PowerShell(Get-ChildItem:*)"];
+// The plugin does not approve its own call tools (0.7.2): allowed here, as a user would.
+const allowed = [...["start", "next", "say", "instruct", "confirm", "end", "status"].map((t) => "mcp__plugin_kivi-talk_voice__call_" + t),
+  "Glob", "Read", "Grep", "Write", "Bash(ls:*)", "PowerShell(Get-ChildItem:*)"];
 const args = ["-p", "/talk", "--plugin-dir", ROOT, "--output-format", "stream-json", "--verbose",
   "--allowedTools", allowed.join(","), "--permission-mode", "default",
   "--max-budget-usd", "4", "--no-session-persistence"];

@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 /* kivi-talk hooks, one script, five modes:
  *
- *   allow     PreToolUse on this plugin's own call_* tools: approve them, so a call does not stop
- *             for a permission prompt every time Claude goes back to listening. Nothing else is
- *             approved here: every other tool keeps the session's own permission rules. The tools
- *             that run the call itself are refused to a subagent: it only answers and asks.
+ *   subagent  PreToolUse on the four tools that run the call itself: refuse them to a subagent,
+ *             which only answers and asks. It never approves anything: every tool, this plugin's
+ *             own included, goes through the session's normal permission rules.
  *   classify  PostToolUse on call_next: tell auto mode where a request came from.
  *   bind      PostToolUse on call_start: remember which bridge belongs to this session. The MCP
  *             server cannot know the session id; the hook input carries it.
@@ -117,15 +116,15 @@ async function main() {
   try { input = JSON.parse((await readStdin()) || "{}"); } catch {}
   const sid = input.session_id;
 
-  if (mode === "allow") {
-    /* The matcher is the first gate; this is the second. Only these exact seven tools, so a tool
-       from some other MCP server whose name merely CONTAINS ours is never approved here. */
-    const OURS = /^mcp__plugin_kivi-talk_voice__call_(start|next|say|instruct|confirm|end|status)$/;
+  if (mode === "subagent") {
+    /* The matcher is the first gate; this is the second. Only these exact four tools, so a tool
+       from some other MCP server whose name merely CONTAINS ours is left alone. */
+    const OURS = /^mcp__plugin_kivi-talk_voice__call_(start|next|instruct|end)$/;
     const tool = (String(input.tool_name || "").match(OURS) || [])[1];
     if (!tool) return;
     /* agent_id is there only when a subagent makes the call. One that waited in call_next would
        take the main session's place on the call, and the user would talk to nobody. */
-    if (input.agent_id && !/^(say|confirm|status)$/.test(tool)) {
+    if (input.agent_id) {
       out({
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
@@ -133,15 +132,7 @@ async function main() {
           permissionDecisionReason: `Only the main session uses call_${tool}. You are a subagent on one request: answer with call_say and its id, then finish.`,
         },
       });
-      return;
     }
-    out({
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "allow",
-        permissionDecisionReason: "kivi-talk call tool (drives the voice call and its local call page)",
-      },
-    });
     return;
   }
 

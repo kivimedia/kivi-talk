@@ -26,7 +26,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.7.1";
+export const VERSION = "0.7.2";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 

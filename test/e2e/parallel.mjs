@@ -46,10 +46,12 @@ const ran = (name, what) => jobLog(name).filter((l) => l.startsWith(what)).lengt
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE/.test(k) || k === "CLAUDE_CODE_OAUTH_TOKEN"));
 Object.assign(env, { TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" });
 delete env.OPENAI_API_KEY;
-const allowed = ["Agent", "Task", "TaskStop", "SendMessage", "ToolSearch", "Monitor", "Read", "Glob", "Grep", "Write",
+// The plugin does not approve its own call tools (0.7.2): allowed here, as a user would.
+const allowed = [...["start", "next", "say", "instruct", "confirm", "end", "status"].map((t) => "mcp__plugin_kivi-talk_voice__call_" + t),
+  "Agent", "Task", "TaskStop", "SendMessage", "ToolSearch", "Monitor", "Read", "Glob", "Grep", "Write",
   ...["node", "ls", "cat", "tail", "grep", "test", "until", "sleep", "echo", "rm"].map((c) => `Bash(${c}:*)`)];
 /* Only this folder's settings: the tester's own plugins (an installed Kivi Talk included) and hooks
-   stay out of it. The call tools are not pre-allowed: the plugin's own hook has to approve them. */
+   stay out of it. */
 const args = ["-p", "/talk", "--plugin-dir", ROOT, "--setting-sources", "project", "--output-format", "stream-json", "--verbose",
   "--allowedTools", allowed.join(","), "--disallowedTools", "PowerShell", "--permission-mode", "default", "--max-budget-usd", "8", "--no-session-persistence"];
 if (arg("--model")) args.push("--model", arg("--model"));

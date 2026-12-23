@@ -65,6 +65,9 @@ already open? That window keeps its old command list: type `/reload-plugins` in 
   pick one: it stops that request and no other. A request still waiting in the queue is dropped.
   One that is being worked on is stopped as soon as Claude hears of it, and Claude tells you what,
   if anything, was already changed. Nothing is undone unless you ask.
+- The plugin does not approve its own tools. In Claude Code's default permission mode it asks
+  before Claude uses Kivi Talk's call tools (`call_start`, `call_next`, `call_say` and the
+  others). Choose not to be asked again for each, or a call will wait for you at the screen.
 - When one of Claude's own tools needs your permission, you hear a heads-up and the call page
   shows a banner. The approval itself is in Claude's window: the call cannot give it for you.
 - Say **"bye"**, **"hang up"**, or press **End call**. Claude gets the whole conversation, with

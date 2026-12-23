@@ -19,6 +19,7 @@ claude plugin install kivi-talk@kivimedia --config keep_transcripts=true --confi
 cd "$WORK/proj"
 # stream-json carries the raw tool results; plain -p output is only Claude's final summary.
 OUT="$(TTC_NO_BROWSER=1 TTC_URL_FILE="$WORK/url" timeout 180 claude -p --output-format stream-json --verbose \
+  --allowedTools "mcp__plugin_kivi-talk_voice__call_start,mcp__plugin_kivi-talk_voice__call_status,mcp__plugin_kivi-talk_voice__call_end" -- \
   "First call call_start, then call_status, then call call_end." 2>&1 || true)"
 echo "$OUT" | grep -oE 'keepTranscripts[^,]*|keySource[^,]*' | sort -u
 if echo "$OUT" | grep -q "${FAKE_KEY}"; then echo "FAIL: the key appeared in Claude's output"; rm -rf "$WORK"; exit 1; fi

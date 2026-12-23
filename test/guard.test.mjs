@@ -26,32 +26,40 @@ async function boundCall(sid = "s") {
   return { b, page: await b.open() };
 }
 
-test("allow approves exactly the seven call tools and nothing that merely contains their names", async () => {
-  const r = await runHook("allow", tmpDir("g"), { session_id: "s1", tool_name: "mcp__plugin_kivi-talk_voice__call_next" });
-  assert.equal(r.code, 0);
-  assert.equal(r.json.hookSpecificOutput.permissionDecision, "allow");
-  const ins = await runHook("allow", tmpDir("g"), { session_id: "s1", tool_name: "mcp__plugin_kivi-talk_voice__call_instruct" });
-  assert.equal(ins.json.hookSpecificOutput.permissionDecision, "allow", "entering listening mode never stops the call for a prompt");
-  assert.equal(r.json.hookSpecificOutput.hookEventName, "PreToolUse");
-  for (const name of ["mcp__evil__mcp__plugin_kivi-talk_voice__call_next", "mcp__plugin_kivi-talk_voice__call_nextx", "Bash", ""]) {
-    assert.equal((await runHook("allow", tmpDir("g"), { tool_name: name })).out, "", `${name || "(empty)"} must not be approved`);
+const PRE = JSON.parse(fs.readFileSync(path.join(ROOT, "hooks", "hooks.json"), "utf8")).hooks.PreToolUse;
+const TOOLS = ["start", "next", "say", "instruct", "confirm", "end", "status"];
+const OWN = "mcp__plugin_kivi-talk_voice__call_";
+// The mode hooks.json really runs, so this cannot pass on a mode nothing uses.
+const PRE_MODE = PRE[0].hooks[0].command.match(/guard\.mjs" (\w+) /)[1];
+
+test("0.7.2: the plugin approves nothing, its own call tools included", async () => {
+  for (const t of TOOLS) {
+    const r = await runHook(PRE_MODE, tmpDir("g"), { session_id: "s1", tool_name: OWN + t });
+    assert.equal(r.code, 0);
+    assert.equal(r.out, "", `call_${t} is left to the user's own permission rules`);
   }
-  const hooks = JSON.parse(fs.readFileSync(path.join(ROOT, "hooks", "hooks.json"), "utf8"));
-  const matcher = new RegExp(hooks.hooks.PreToolUse[0].matcher);
-  assert.ok(matcher.test("mcp__plugin_kivi-talk_voice__call_confirm"));
-  assert.ok(matcher.test("mcp__plugin_kivi-talk_voice__call_instruct"));
-  assert.ok(!matcher.test("mcp__evil__mcp__plugin_kivi-talk_voice__call_next"), "the matcher is anchored");
+  for (const name of ["mcp__evil__" + OWN + "next", OWN + "nextx", "Bash", ""]) {
+    assert.equal((await runHook(PRE_MODE, tmpDir("g"), { tool_name: name, agent_id: "a1" })).out, "", `${name || "(empty)"} is not this hook's business`);
+  }
+  assert.equal(PRE.length, 1);
+  const src = fs.readFileSync(path.join(ROOT, "hooks", "guard.mjs"), "utf8");
+  assert.doesNotMatch(src, /permissionDecision:\s*["'](?:allow|ask)["']|updatedInput|bypassPermissions/, "no hook path can approve a call or change its input");
 });
 
 test("0.7.0: a subagent may answer and ask on the call, but the tools that run it are refused to it", async () => {
-  const ask = async (tool, extra) => (await runHook("allow", tmpDir("g"), { session_id: "s1", tool_name: "mcp__plugin_kivi-talk_voice__call_" + tool, ...extra })).json.hookSpecificOutput;
-  const sub = { agent_id: "a7e6ad1283e278882", agent_type: "general-purpose" };
-  for (const t of ["say", "confirm", "status"]) assert.equal((await ask(t, sub)).permissionDecision, "allow", t);
+  const sub = { session_id: "s1", agent_id: "a7e6ad1283e278882", agent_type: "general-purpose" };
+  const matcher = new RegExp(PRE[0].matcher);
+  assert.ok(!matcher.test("mcp__evil__" + OWN + "next"), "the matcher is anchored");
+  for (const t of ["say", "confirm", "status"]) {
+    assert.ok(!matcher.test(OWN + t), t);
+    assert.equal((await runHook(PRE_MODE, tmpDir("g"), { ...sub, tool_name: OWN + t })).out, "", t);
+  }
   for (const t of ["next", "start", "end", "instruct"]) {
-    const r = await ask(t, sub);
+    assert.ok(matcher.test(OWN + t), t);
+    const r = (await runHook(PRE_MODE, tmpDir("g"), { ...sub, tool_name: OWN + t })).json.hookSpecificOutput;
+    assert.equal(r.hookEventName, "PreToolUse");
     assert.equal(r.permissionDecision, "deny", t);
     assert.match(r.permissionDecisionReason, /Only the main session/);
-    assert.equal((await ask(t, {})).permissionDecision, "allow", t + " from the main session");
   }
 });
 

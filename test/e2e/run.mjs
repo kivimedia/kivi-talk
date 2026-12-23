@@ -102,11 +102,12 @@ say("question audio", WAV);
 /* -------------------------------------------------------------- claude -- */
 const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_OPENAI_API_KEY: KEY, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
 delete env["OPENAI_API_KEY"];
-/* The call tools are deliberately NOT pre-allowed here: the plugin's own PreToolUse hook has to
-   approve them, or this run stalls on the first call_start. In auto mode the delete is not
+/* The plugin does not approve its own call tools (0.7.2), and -p cannot answer a prompt, so they
+   are allowed here the way a user would allow them. In auto mode the delete is not
    pre-allowed either: auto mode's classifier decides, with the plugin's note about where the
    request came from. */
-const allowed = ["Glob", "Read", "Grep", "Bash(ls:*)", "PowerShell(Get-ChildItem:*)"];
+const allowed = [...["start", "next", "say", "instruct", "confirm", "end", "status"].map((t) => "mcp__plugin_kivi-talk_voice__call_" + t),
+  "Glob", "Read", "Grep", "Bash(ls:*)", "PowerShell(Get-ChildItem:*)"];
 if (PERMISSION_MODE === "default") allowed.push("Bash(rm:*)", "PowerShell(Remove-Item:*)");
 const args = ["-p", PROMPT, "--plugin-dir", ROOT, "--output-format", "stream-json", "--verbose",
   "--allowedTools", allowed.join(","), "--permission-mode", PERMISSION_MODE,

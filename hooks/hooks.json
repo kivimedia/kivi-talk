@@ -1,11 +1,11 @@
 {
-  "description": "kivi-talk: approve only its own call tools, keep the voice loop alive while a call is open, and say permission prompts out loud (and show them on the call page)",
+  "description": "kivi-talk: keep subagents off the tools that run the call, keep the voice loop alive while a call is open, and say permission prompts out loud (and show them on the call page)",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^mcp__plugin_kivi-talk_voice__call_(start|next|say|instruct|confirm|end|status)$",
+        "matcher": "^mcp__plugin_kivi-talk_voice__call_(start|next|instruct|end)$",
         "hooks": [
-          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs\" allow \"${CLAUDE_PLUGIN_DATA}\"" }
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.mjs\" subagent \"${CLAUDE_PLUGIN_DATA}\"" }
         ]
       }
     ],

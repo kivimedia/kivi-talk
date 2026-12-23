@@ -73,21 +73,22 @@ parties, check before using it on that code.
 
 ## Permissions
 
-The plugin approves only its own `call_*` tools, without a prompt. They drive the call and its
-page: they cannot run commands or change files. `call_say` can show a local file Claude names on
-the call page, on this computer only, the way Claude could paste it into the chat; network and
+The plugin approves nothing, its own tools included. Its `call_*` tools go through your normal
+Claude Code permission mode, so in the default mode Claude Code asks before it uses them; you can
+choose there not to be asked again. They drive the call and its page: they cannot run commands or
+change files. `call_say` can show a local file Claude names on the call page, on this computer only, the way Claude could paste it into the chat; network and
 device paths (such as `\\server\share`) are refused before anything touches them, because on
 Windows even looking one up would make the computer connect to that server with your credentials.
 
-Everything else goes through your normal Claude Code permission mode. Files you share on a call
+Everything else goes through the same permission mode. Files you share on a call
 are saved outside your project folder, so in the default mode Claude's first look at one asks for
 your approval in Claude's window (the call page shows a banner); with
 `permissions.blockReadsOutsideWorkingDirectories` on, add the plugin data folder with `/add-dir`
 first. For hands-free work, a mode that auto-approves more is your choice to make; the plugin never
 changes it.
 
-A subagent may answer, ask for approval and read the call's status. The same hook refuses it the
-tools that run the call (`call_start`, `call_next`, `call_instruct`, `call_end`), so it can never
+A subagent may answer, ask for approval and read the call's status. The plugin's one PreToolUse
+hook refuses it the tools that run the call (`call_start`, `call_next`, `call_instruct`, `call_end`), so it can never
 take a request away from the session you are talking to, or hang up on you.
 
 ## Your OpenAI key
@@ -100,14 +101,13 @@ and Linux). Use a key with a spending limit. Never paste a key into a GitHub iss
 
 The automated scan raises these on Kivi Talk. Each is expected; here is exactly what the code does.
 
-- **A hook grants permission.** `hooks/hooks.json` has one PreToolUse hook that approves only
-  this plugin's own seven tools, by an anchored name match
-  (`^mcp__plugin_kivi-talk_voice__call_(start|next|say|instruct|confirm|end|status)$`), and
-  `hooks/guard.mjs` checks the exact name a second time (and refuses four of the seven to a
-  subagent, see Permissions above). No other tool is ever approved, including
-  one from another server whose name merely contains ours (`test/guard.test.mjs` proves both).
-  Without it, a voice call would stop for an on-screen prompt every time Claude goes back to
-  listening. These tools cannot run commands or change files (see Permissions above).
+- **A hook can decide on tool calls.** Since 0.7.2 no hook approves anything. `hooks/hooks.json`
+  has one PreToolUse hook, on this plugin's own `call_start`, `call_next`, `call_instruct` and
+  `call_end` by an anchored name match. Its only decision is "deny", when a subagent calls one of
+  them (see Permissions above); for the main session it returns nothing, so the user's normal
+  permission rules decide. It never returns "allow" and never changes a tool's input
+  (`test/guard.test.mjs` proves it). Up to 0.7.1 the same hook approved the plugin's own tools;
+  that was removed.
 - **The plugin uses a credential from your machine.** The only credential is the user's own
   OpenAI API key, from, in order: a key the user pasted on the local call page (checked with
   OpenAI first, then saved in the plugin data folder), the plugin's `sensitive` userConfig value,
