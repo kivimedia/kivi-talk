@@ -108,6 +108,12 @@ The automated scan raises these on Kivi Talk. Each is expected; here is exactly 
   permission rules decide. It never returns "allow" and never changes a tool's input
   (`test/guard.test.mjs` proves it). Up to 0.7.1 the same hook approved the plugin's own tools;
   that was removed.
+- **A hook adds context for auto mode's safety check.** After `call_next` returns, `hooks/guard.mjs`
+  (mode `classify`, PostToolUse) passes the user's own request from the call to Claude Code's auto
+  mode safety check as `classifierContext`. It says where the words came from: typed on the local
+  call page, or spoken and transcribed from the microphone, not speaker-verified. When a call ends
+  it passes only the requests still open. It approves no tool call and changes no permission mode,
+  but it does give that check information it uses when deciding.
 - **The plugin uses a credential from your machine.** The only credential is the user's own
   OpenAI API key, from, in order: a key the user pasted on the local call page (checked with
   OpenAI first, then saved in the plugin data folder), the plugin's `sensitive` userConfig value,
