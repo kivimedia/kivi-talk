@@ -282,7 +282,7 @@ async function scenario(num, name, fn) {
   const mock = await mockOpenAI();
   const b = startBridge({
     TTC_OPENAI_BASE: mock.base,
-    TTC_OPENAI_API_KEY: "sk-test-" + "x".repeat(40),
+    TTC_OPTION_OPENAI_API_KEY: "sk-test-" + "x".repeat(40),
     TTC_PAGE_GONE_SECONDS: "3600",
   });
   let ctx = null, page = null;

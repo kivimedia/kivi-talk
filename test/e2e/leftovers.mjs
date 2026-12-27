@@ -13,7 +13,7 @@
  *   -> bridge -> a REAL `claude -p` with this plugin loaded.
  *
  * Costs real money on the OpenAI key (about $0.05 a minute, a run is ~1.5 minutes). Needs the
- * same env as run.mjs: TTC_E2E_OPENAI_KEY, PUPPETEER_FROM, optional CHROME_PATH. Windows only
+ * same as run.mjs: an OpenAI key pasted when it asks, PUPPETEER_FROM, optional CHROME_PATH. Windows only
  * (the question audio is synthesised with SAPI).
  */
 import fs from "node:fs";
@@ -22,9 +22,10 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { askKey, giveKey } from "./ask_key.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const KEY = (process.env.TTC_E2E_OPENAI_KEY || "").trim();
+const KEY = await askKey();
 const CHROME = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const PUPPETEER_FROM = process.env.PUPPETEER_FROM || path.join(ROOT, "package.json");
 const LINES = [
@@ -42,7 +43,7 @@ const T0 = Date.now();
 const say = (...a) => console.log(`[+${((Date.now() - T0) / 1000).toFixed(1)}s]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-if (!KEY) { console.error("TTC_E2E_OPENAI_KEY is not set"); process.exit(2); }
+if (!KEY) { console.error("no OpenAI key was entered"); process.exit(2); }
 if (process.platform !== "win32") { console.error("Windows only (SAPI speech)"); process.exit(2); }
 say(`run dir ${RUN} (key ends in ${KEY.slice(-4)})`);
 fs.mkdirSync(WORK, { recursive: true });
@@ -84,8 +85,8 @@ fs.writeFileSync(WAV, Buffer.concat([head, pcm]));
 say("question audio", WAV);
 
 /* ------------------------------------------------------------ claude -- */
-const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_OPENAI_API_KEY: KEY, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
-delete env["OPENAI_API_KEY"];
+giveKey(DATA, KEY);
+const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
 // The plugin does not approve its own call tools (0.7.2): allowed here, as a user would.
 const allowed = [...["start", "next", "say", "instruct", "confirm", "end", "status"].map((t) => "mcp__plugin_kivi-talk_voice__call_" + t),
   "Glob", "Read", "Grep", "Write", "Bash(ls:*)", "PowerShell(Get-ChildItem:*)"];

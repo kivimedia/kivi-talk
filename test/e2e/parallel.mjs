@@ -42,10 +42,9 @@ const jobLog = (name) => { try { return fs.readFileSync(path.join(WORK, name + "
 const ran = (name, what) => jobLog(name).filter((l) => l.startsWith(what)).length;
 
 /* -------------------------------------------------------------- claude -- */
-// The parent session's own CLAUDE* variables would make this a child of it; the key is not needed.
+// The parent session's own CLAUDE* variables would make this a child of it. No OpenAI key is needed.
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^CLAUDE/.test(k) || k === "CLAUDE_CODE_OAUTH_TOKEN"));
 Object.assign(env, { TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" });
-delete env.OPENAI_API_KEY;
 // The plugin does not approve its own call tools (0.7.2): allowed here, as a user would.
 const allowed = [...["start", "next", "say", "instruct", "confirm", "end", "status"].map((t) => "mcp__plugin_kivi-talk_voice__call_" + t),
   "Agent", "Task", "TaskStop", "SendMessage", "ToolSearch", "Monitor", "Read", "Glob", "Grep", "Write",

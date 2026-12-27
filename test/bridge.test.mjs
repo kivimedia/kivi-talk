@@ -74,7 +74,7 @@ test("call_instruct pushes a redacted instruction, never a spoken answer, and cl
 
 test("the voice briefing defines listening mode as opt-in", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     await page.post("live", { sdp: "v=0 offer" });
     const sent = JSON.parse(oa.seen.find((s) => s.url === "/v1/live/sessions").body);
@@ -92,7 +92,7 @@ test("the voice briefing defines listening mode as opt-in", async () => {
    task from talk. Remarks, reactions and status questions stay with the voice. */
 test("the voice briefing gates tasks from talk, and a question about the work or the call is a task", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     await page.post("live", { sdp: "v=0 offer" });
     const brief = JSON.parse(oa.seen.find((s) => s.url === "/v1/live/sessions").body).session.instructions;
@@ -537,7 +537,7 @@ test("the hook token opens status and notices only, and never from a browser", a
 });
 
 test("the page is locked down: CSP with nonce, no framing, no key inside", async () => {
-  const { b, page } = await started({ TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     const r = await page.get("");
     const html = await r.text();
@@ -732,7 +732,7 @@ test("call_confirm declines on timeout, when the page is gone, and when the call
 
 test("/live proxies the offer with the key server-side and returns only the answer", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY, TTC_VOICE: "marin" });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY, TTC_VOICE: "marin" });
   try {
     const r = await page.post("live", { sdp: "v=0 offer" });
     assert.equal(r.status, 200);
@@ -761,7 +761,7 @@ test("/live with no key asks for one; a refused key says so without echoing it",
     assert.equal(r.status, 400);
     assert.equal(r.json.needKey, true);
   } finally { noKey.b.stop(); }
-  const bad = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const bad = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     const r = await bad.page.post("live", { sdp: "v=0 offer" });
     assert.equal(r.status, 401);
@@ -771,16 +771,43 @@ test("/live with no key asks for one; a refused key says so without echoing it",
   } finally { bad.b.stop(); oa.close(); }
 });
 
-test("key sources: an unfilled plugin placeholder is ignored, the plugin setting is used when set", async () => {
+test("key sources: only a key the user gave this plugin, never one already in the environment", async () => {
   const oa = await mockOpenAI();
-  const a = await started({ TTC_OPENAI_BASE: oa.base, CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY: "${user_config.openai_api_key}", OPENAI_API_KEY: KEY });
+  const placeholder = "${user_config.openai_api_key}";
+  /* Every name an earlier version, or a user's own shell, could carry a key under. */
+  const inherited = { OPENAI_API_KEY: KEY, TTC_OPENAI_API_KEY: KEY, CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY: KEY };
+  const a = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: placeholder, ...inherited });
   try {
-    assert.equal(JSON.parse(await a.b.tool("call_status")).keySource, "OPENAI_API_KEY environment variable");
+    assert.equal(JSON.parse(await a.b.tool("call_status")).keySource, "none");
+    const r = await a.page.post("live", { sdp: "v=0 offer" });
+    assert.equal(r.status, 400);
+    assert.equal(r.json.needKey, true, "the call page asks for a key instead");
+    assert.equal(oa.seen.length, 0, "and nothing was sent to OpenAI");
   } finally { a.b.stop(); }
-  const c = await started({ TTC_OPENAI_BASE: oa.base, CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY: KEY });
+  const c = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     assert.equal(JSON.parse(await c.b.tool("call_status")).keySource, "plugin setting");
   } finally { c.b.stop(); oa.close(); }
+});
+
+test("the plugin setting reaches the server through user_config, and no shipped file reads a key from the environment", () => {
+  const read = (f) => fs.readFileSync(path.join(ROOT, f), "utf8");
+  assert.equal(JSON.parse(read(".mcp.json")).mcpServers.voice.env.TTC_OPTION_OPENAI_API_KEY, "${user_config.openai_api_key}");
+  assert.equal(JSON.parse(read(".claude-plugin/plugin.json")).userConfig.openai_api_key.sensitive, true);
+  const files = ["server/bridge.mjs", "hooks/guard.mjs", ...fs.readdirSync(path.join(ROOT, "test/e2e")).map((f) => "test/e2e/" + f)];
+  for (const f of files) {
+    const names = [...read(f).matchAll(/\b(?:ENV|process\.env)(?:\.|\[["'])(\w*OPENAI\w*KEY\w*)/g)].map((m) => m[1]);
+    assert.deepEqual(names.filter((n) => n !== "TTC_OPTION_OPENAI_API_KEY"), [], f);
+  }
+});
+
+test("the key goes to OpenAI, or to a mock on this computer, and to no other server", () => {
+  const real = "https://api.openai.com";
+  assert.equal(bridgeMod.openaiBase(undefined), real);
+  assert.equal(bridgeMod.openaiBase("http://127.0.0.1:4567/"), "http://127.0.0.1:4567");
+  for (const other of ["https://example.com", "http://127.0.0.1.example.com", "http://127.0.0.1@example.com", "http://10.0.0.5:80", "nonsense"]) {
+    assert.equal(bridgeMod.openaiBase(other), real, other);
+  }
 });
 
 test("/key checks the key with OpenAI before saving it, and saves it only on disk", async () => {
@@ -925,7 +952,7 @@ test("a repeat delegation joins the NEWEST request, not the oldest in flight", a
 
 test("one voice session per call: a second /live is refused until the first is abandoned", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     const first = await page.post("live", { sdp: "v=0 a" });
     assert.equal(first.status, 200);
@@ -1448,7 +1475,7 @@ test("there is no activity feed (F6 skipped): the hook token opens nothing new",
 
 test("the voice briefing covers the screen, files the user shares, and cancelling", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     await page.post("live", { sdp: "v=0 offer" });
     const brief = JSON.parse(oa.seen.find((s) => s.url === "/v1/live/sessions").body).session.instructions;
@@ -1930,7 +1957,7 @@ test("0.6.3: when the browser opened the call, the one link to show is the page 
    wiped the other tab's attempt, so the next Start opened a second paid voice session. */
 test("0.6.3: a tab refused because another tab is connecting cannot cancel that tab's attempt", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: KEY });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: KEY });
   try {
     const mine = await page.post("live", { sdp: "v=0 tab B" });
     assert.equal(mine.status, 200);

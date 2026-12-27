@@ -8,7 +8,7 @@
  *
  * Costs real money on the OpenAI key (about $0.05 a minute of call, a run is 1-2 minutes) and
  * one short Claude session. Needs:
- *   TTC_E2E_OPENAI_KEY  an OpenAI key with gpt-live-1 access (never printed)
+ *   an OpenAI key with gpt-live-1 access, pasted when it asks (or piped in; never printed)
  *   PUPPETEER_FROM      a package.json whose node_modules has puppeteer-core
  *   CHROME_PATH         Chrome/Chromium binary (defaults to the usual Windows path)
  *   ASK_WAV             optional: the question as a WAV. On Windows one is synthesised.
@@ -21,13 +21,14 @@ import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { askKey, giveKey } from "./ask_key.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const arg = (name, dflt) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : dflt; };
 const PROMPT = arg("--prompt", "/talk");
 // "default" pre-allows the delete; "auto" leaves it to auto mode's classifier (and our note to it).
 const PERMISSION_MODE = arg("--permission-mode", "default");
-const KEY = (process.env.TTC_E2E_OPENAI_KEY || "").trim();
+const KEY = await askKey();
 const CHROME = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const PUPPETEER_FROM = process.env.PUPPETEER_FROM || path.join(ROOT, "package.json");
 const QUESTION = "Please ask Claude how many markdown files are in this folder.";
@@ -46,7 +47,7 @@ const T0 = Date.now();
 const say = (...a) => console.log(`[+${((Date.now() - T0) / 1000).toFixed(1)}s]`, ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-if (!KEY) { console.error("TTC_E2E_OPENAI_KEY is not set"); process.exit(2); }
+if (!KEY) { console.error("no OpenAI key was entered"); process.exit(2); }
 say(`run dir ${RUN} (key ends in ${KEY.slice(-4)})`);
 
 /* ------------------------------------------------------------ fixture -- */
@@ -100,8 +101,8 @@ const WAV = wav();
 say("question audio", WAV);
 
 /* -------------------------------------------------------------- claude -- */
-const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_OPENAI_API_KEY: KEY, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
-delete env["OPENAI_API_KEY"];
+giveKey(DATA, KEY);
+const env = { ...process.env, TTC_NO_BROWSER: "1", TTC_URL_FILE: URL_FILE, TTC_DATA_DIR: DATA, TTC_KEEP_TRANSCRIPTS: "1" };
 /* The plugin does not approve its own call tools (0.7.2), and -p cannot answer a prompt, so they
    are allowed here the way a user would allow them. In auto mode the delete is not
    pre-allowed either: auto mode's classifier decides, with the plugin's note about where the

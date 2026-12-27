@@ -26,11 +26,17 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.7.2";
+export const VERSION = "0.7.3";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ENV = process.env;
 
-const OPENAI_BASE = (ENV.TTC_OPENAI_BASE || "https://api.openai.com").replace(/\/+$/, "");
+/* The key is only ever sent here. The tests may point it at a mock on this computer; any other
+   address is ignored, so nothing in the environment can send the key to another server. */
+export function openaiBase(value) {
+  const v = String(value || "").trim().replace(/\/+$/, "");
+  return /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(v) ? v : "https://api.openai.com";
+}
+const OPENAI_BASE = openaiBase(ENV.TTC_OPENAI_BASE);
 const MODEL = ENV.TTC_MODEL || "gpt-live-1.2"; // 0.7.1: GPT-Live-1.2 (same session shape and price as 1.1); TTC_MODEL=gpt-live-1.1 goes back
 const VOICE = (ENV.TTC_VOICE || "").trim();
 const LANGUAGE = (ENV.TTC_LANGUAGE || "").trim();
@@ -141,12 +147,10 @@ export function resolveKey() {
   if (saved) return { key: saved, source: "saved on this computer" };
   /* The plugin setting reaches an MCP server ONLY through ${user_config.*} substitution in
      .mcp.json (TTC_OPTION_*): Claude Code exports CLAUDE_PLUGIN_OPTION_* to hook processes, not
-     to MCP servers. TTC_OPENAI_API_KEY is for tests and manual runs. */
-  const opt = realKey(ENV.TTC_OPTION_OPENAI_API_KEY) || realKey(ENV.CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY)
-    || realKey(ENV.TTC_OPENAI_API_KEY);
+     to MCP servers. Those two are the only places a key can come from. A key the user has set in
+     their environment for something else is theirs, not ours: it is never read. */
+  const opt = realKey(ENV.TTC_OPTION_OPENAI_API_KEY);
   if (opt) return { key: opt, source: "plugin setting" };
-  const env = realKey(ENV.OPENAI_API_KEY);
-  if (env) return { key: env, source: "OPENAI_API_KEY environment variable" };
   return { key: "", source: "none" };
 }
 
@@ -596,7 +600,7 @@ const SECRET_PATTERNS = [
 export function redactSecrets(s) {
   let out = String(s || "");
   for (const re of SECRET_PATTERNS) out = out.replace(re, " [secret removed] ");
-  // NAME=value and NAME: value, including .env names like DB_PASSWORD or OPENAI_API_KEY.
+  // NAME=value and NAME: value, including .env names like DB_PASSWORD or SOME_API_KEY.
   out = out.replace(/\b([A-Za-z0-9_]*(?:password|passwd|passcode|secret|token|api[_ -]?key|private[_ -]?key)[A-Za-z0-9_]*)(\s*[:=]\s*)["']?[^\s"']+["']?/gi, "$1$2[removed]");
   // "the password is hunter2" / "my token was abc123".
   return out.replace(/\b(password|passcode|secret|token|api key|private key)(\s+(?:is|was|=)\s+)["']?[^\s"',.;]+/gi, "$1$2[removed]");
@@ -1012,7 +1016,7 @@ async function postKey(res, body) {
   cfg.openai_api_key = key;
   writeConfig(cfg);
   log(`OpenAI key saved (${keyHint(key)}) to ${CONFIG_FILE}`);
-  const overrides = Boolean(realKey(ENV.TTC_OPTION_OPENAI_API_KEY) || realKey(ENV.CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY));
+  const overrides = Boolean(realKey(ENV.TTC_OPTION_OPENAI_API_KEY));
   return sendJson(res, 200, { ok: true, keyHint: keyHint(key), configFile: CONFIG_FILE,
     note: overrides ? "This key is used instead of the one in the plugin settings." : "" });
 }

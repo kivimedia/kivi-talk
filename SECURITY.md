@@ -114,16 +114,20 @@ The automated scan raises these on Kivi Talk. Each is expected; here is exactly 
   call page, or spoken and transcribed from the microphone, not speaker-verified. When a call ends
   it passes only the requests still open. It approves no tool call and changes no permission mode,
   but it does give that check information it uses when deciding.
-- **The plugin uses a credential from your machine.** The only credential is the user's own
-  OpenAI API key, from, in order: a key the user pasted on the local call page (checked with
-  OpenAI first, then saved in the plugin data folder), the plugin's `sensitive` userConfig value,
-  or an `OPENAI_API_KEY` environment variable. It is sent only in the `Authorization` header to
-  the key's own issuer, `https://api.openai.com`, for exactly two requests: `GET /v1/models/<model>`
+- **The plugin uses an OpenAI key the user gives it.** Since 0.7.3 it reads no credential that is
+  already on the machine: a key set in the user's environment is never read (up to 0.7.2 it was the
+  last fallback; that was removed, and `test/bridge.test.mjs` proves it). The key comes from one of
+  two places where the user enters it for this plugin: the `sensitive` userConfig value
+  `openai_api_key`, passed as `${user_config.openai_api_key}` in `.mcp.json`, or a key the user
+  pasted on the local call page (checked with OpenAI first, then saved in the plugin data folder;
+  it replaces the setting, so a refused key can be corrected there). It is sent only in the
+  `Authorization` header to the key's own issuer, `https://api.openai.com`, for exactly two requests: `GET /v1/models/<model>`
   (to check a pasted key) and `POST /v1/live/sessions` (to open the user's voice session). It is
   never sent to the call page, never logged, and removed from the environment of the one process
-  the plugin starts. `TTC_OPENAI_BASE` changes that host only so the tests can use a local mock.
-  The flagged test files use fake keys, except `test/e2e/run.mjs` and `test/e2e/leftovers.mjs`,
-  which a developer runs by hand with a real key in `TTC_E2E_OPENAI_KEY`; they are not part of
+  the plugin starts. `TTC_OPENAI_BASE` lets the tests use a mock on `127.0.0.1`; any other
+  address is ignored, so the key cannot be sent to another server.
+  The test files use fake keys, except `test/e2e/run.mjs` and `test/e2e/leftovers.mjs`, which a
+  developer runs by hand and which ask for a key to be pasted at the start; they are not part of
   the plugin's behaviour.
 - **A download-and-run pattern.** Nothing is downloaded and run. The one process the plugin starts
   is the operating system's own link opener (`rundll32 url.dll`, `open`, `xdg-open`, or

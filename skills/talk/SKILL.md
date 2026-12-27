@@ -1,6 +1,6 @@
 ---
 name: talk
-description: Start a voice call with this Claude session. The user talks out loud (OpenAI gpt-live-1.2 voice, their own key); you do the work here with your normal tools and answer out loud. Only when the user runs /talk.
+description: Start a voice call with this Claude session. The user talks out loud (OpenAI gpt-live-1.2 voice, on the key they entered in the plugin's settings); you do the work here with your normal tools and answer out loud. Only when the user runs /talk.
 argument-hint: "[what you want to work on]"
 disable-model-invocation: true
 ---

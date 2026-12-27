@@ -245,7 +245,7 @@ test("a late empty delegation belongs to the newest request, even when an older 
 
 test("the voice is told that Claude works on several things at once, and that answers can come in any order", async () => {
   const oa = await mockOpenAI();
-  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPENAI_API_KEY: "sk-test-" + "x".repeat(40) });
+  const { b, page } = await started({ TTC_OPENAI_BASE: oa.base, TTC_OPTION_OPENAI_API_KEY: "sk-test-" + "x".repeat(40) });
   try {
     await page.post("live", { sdp: "v=0 offer" });
     const brief = JSON.parse(oa.seen.find((s) => s.url === "/v1/live/sessions").body).session.instructions;

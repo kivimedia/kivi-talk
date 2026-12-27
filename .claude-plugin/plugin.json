@@ -1,7 +1,7 @@
 {
   "name": "kivi-talk",
-  "version": "0.7.2",
-  "description": "Kivi Talk: talk out loud to the Claude Code session you are in. The voice is powered by OpenAI GPT-Live on your own OpenAI key; your session does the work with its own tools while you talk. Type /talk.",
+  "version": "0.7.3",
+  "description": "Kivi Talk: talk out loud to the Claude Code session you are in. The voice is powered by OpenAI GPT-Live on an OpenAI key you enter in the plugin's settings; your session does the work with its own tools while you talk. Type /talk.",
   "author": { "name": "Kivi Media", "url": "https://github.com/kivimedia" },
   "repository": "https://github.com/kivimedia/kivi-talk",
   "homepage": "https://github.com/kivimedia/kivi-talk#readme",
@@ -13,7 +13,7 @@
     "openai_api_key": {
       "type": "string",
       "title": "OpenAI API key",
-      "description": "Your own OpenAI API key (starts with sk-). Used only to open GPT-Live voice sessions, billed to your OpenAI account, about $0.05 a minute while a call is live. You can leave this empty and paste it on the call page the first time instead.",
+      "description": "Your own OpenAI API key (starts with sk-). Used only to open GPT-Live voice sessions, billed to your OpenAI account, about $0.05 a minute while a call is live. You can leave this empty and paste it on the call page the first time instead. A key set in your environment is never used.",
       "sensitive": true
     },
     "keep_transcripts": {

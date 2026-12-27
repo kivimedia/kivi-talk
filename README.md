@@ -20,7 +20,8 @@ under its own permission rules, and answers out loud.
 ```
 
 When the plugin is enabled, Claude Code asks for your **OpenAI API key** (masked, stored in your
-system's secure storage). Skip it and the call page asks for it the first time instead.
+system's secure storage). Skip it and the call page asks for it the first time instead. Those are
+the only two places a key comes from: a key already set in your environment is never read.
 
 Requires Node.js 20 or later on your PATH, and a desktop browser with a microphone
 (Chrome, Edge, Firefox or Safari).
@@ -164,13 +165,14 @@ Installed copies update only when `version` in `.claude-plugin/plugin.json` chan
 
 ```
 npm test                              # unit tests, no network
-TTC_E2E_OPENAI_KEY=sk-... PUPPETEER_FROM=/path/with/puppeteer-core/package.json node test/e2e/run.mjs
+PUPPETEER_FROM=/path/with/puppeteer-core/package.json node test/e2e/run.mjs   # asks for a key
 claude --plugin-dir .                 # try it without installing
 ```
 
 The end-to-end test plays a spoken question into a headless Chrome fake microphone, runs a real
 `claude -p` session with the plugin, and checks that the answer is spoken back. It uses a minute
-or two of gpt-live-1.2.
+or two of gpt-live-1.2. It asks you to paste an OpenAI key when it starts and keeps it only for
+that run.
 
 Two more need no OpenAI key. `node test/e2e/page_sim.mjs` drives the real call page in headless
 Chrome against a simulated voice. `node test/e2e/parallel.mjs` runs a real `claude -p` session on

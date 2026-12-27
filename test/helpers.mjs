@@ -42,7 +42,7 @@ export function startBridge(env = {}) {
   const data = tmpDir("data");
   const urlFile = path.join(data, "url.txt");
   const clean = { ...process.env };
-  for (const k of ["OPENAI_API_KEY", "CLAUDE_PLUGIN_OPTION_OPENAI_API_KEY", "TTC_OPENAI_API_KEY", "CLAUDE_PLUGIN_DATA",
+  for (const k of ["OPENAI_API_KEY", "TTC_OPTION_OPENAI_API_KEY", "CLAUDE_PLUGIN_DATA",
     "TTC_PLUGIN_DATA", "CLAUDE_PLUGIN_OPTION_KEEP_TRANSCRIPTS"]) delete clean[k];
   const child = spawn(process.execPath, [path.join(ROOT, "server", "bridge.mjs")], {
     env: { ...clean, TTC_NO_BROWSER: "1", TTC_DATA_DIR: data, TTC_URL_FILE: urlFile, TTC_KEEP_TRANSCRIPTS: "1", ...env },
